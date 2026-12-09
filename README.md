@@ -1,6 +1,6 @@
 # CodexCredits
 
-Android and Windows share the same Rust/Tauri 2 backend and TypeScript UI. This is the only maintained cross-platform repository. [android-codex-tools](https://github.com/ChrisTorng/android-codex-tools) is no longer a maintained application source. During the **v2.0.12 signing transition only**, temporary workflows accessed the original Android signing cache. The keystore was then encrypted for the maintainer, migrated into this repository's Actions secret, and independently verified by a successful signed APK build. Those temporary workflows have been retired; the legacy repository remains a source-code reference. MIT license.
+Android and Windows share the same Rust/Tauri 2 backend and TypeScript UI. The Android build reads its Java sources from `mobile/android/`. Six files were imported unchanged from [android-codex-tools at `7055017`](https://github.com/ChrisTorng/android-codex-tools/tree/7055017ca542b66db8716b458ab8534aa563ebc8/app/src/main/java/com/christorng/androidcodextools). The original Android signing key was migrated to this repository's Actions secret during v2.0.12. MIT license.
 
 ## Windows layout
 
@@ -12,7 +12,7 @@ The status page contains the five-hour and weekly cards, next schedule, manual t
 
 ## App name and upgrades
 
-Both Android and Windows display **Codex Credits** (app launcher, header, notifications and tray/shortcut names). Current build version: **2.0.29**. Android retains package ID `com.christorng.androidcodextools` and Windows retains app identifier `com.christorng.codexcredits` and the internal NSIS product name `CodexCredits`, preserving in-place upgrades and existing data.
+Both Android and Windows display **Codex Credits** (app launcher, header, notifications and tray/shortcut names). Current build version: **2.0.30**. Android retains package ID `com.christorng.androidcodextools` and Windows retains app identifier `com.christorng.codexcredits` and the internal NSIS product name `CodexCredits`, preserving in-place upgrades and existing data.
 
 ## Downloads and verification
 
