@@ -5,7 +5,7 @@ This is the **only maintained** repository for the cross-platform Codex Credits 
 ## Scope and tooling
 
 - Maintain all **product source code** exclusively in `ChrisTorng/CodexCredits`.
-- **Original signing-key migration completed 2026-10-30:** temporarily signed and encrypted the old cached keystore using one-time workflows, migrated the original key to the **new** repo Actions Secret, verified independent signing in [CodexCredits run 41057160230](https://github.com/ChrisTorng/CodexCredits/actions/runs/41057160230), then removed the temporary old-repo workflows in commit `239000c9`. The legacy repo is now a read-only Java reference; do not modify it for future releases. Keep the legacy signing cache as backup until separate retention and recovery planning.
+- **Original signing-key migration completed 2026-10-30:** temporarily signed and encrypted the old cached keystore using one-time workflows, migrated the original key to the **new** repo Actions Secret, verified independent signing in [CodexCredits run 41057160230](https://github.com/ChrisTorng/CodexCredits/actions/runs/41057160230), then removed the temporary old-repo workflows in commit `239000c9`. The legacy repo is a historical reference. The Android build uses only Java sources in this repository's `mobile/android/` directory. Keep the legacy signing cache as backup until separate retention and recovery planning.
 - Use OpenAI's official GitHub plugin for repository work, **never** request GitHub Repo Creator for this existing repository.
 
 ## Unified branding and upgrade requirements

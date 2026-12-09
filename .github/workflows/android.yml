@@ -22,11 +22,6 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with:
-          repository: ChrisTorng/android-codex-tools
-          ref: 7055017ca542b66db8716b458ab8534aa563ebc8
-          path: legacy
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -54,8 +49,8 @@ jobs:
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           npm run tauri -- android init --ci --skip-targets-install --config src-tauri/tauri.android.conf.json
-      - name: Integrate original Android native engine
-        run: python3 mobile/android/prepare.py --legacy legacy
+      - name: Integrate Android native engine
+        run: python3 mobile/android/prepare.py
       - name: Compile optimized ARM64 Release APK (not installable without the original signing key)
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"

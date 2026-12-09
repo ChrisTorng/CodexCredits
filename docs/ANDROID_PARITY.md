@@ -1,6 +1,6 @@
 # Android ↔ Windows fidelity matrix
 
-Android source of truth: [ChrisTorng/android-codex-tools](https://github.com/ChrisTorng/android-codex-tools). **Do not modify the Android repository**. This matrix describes implementation and verification separately.
+Android's maintained native sources are in [`mobile/android/`](../mobile/android/). This matrix records retained behavior from the original Android app and its verification status.
 
 | Android location | Target behavior | Windows port | Verification / difference |
 | --- | --- | --- | --- |

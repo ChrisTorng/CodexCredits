@@ -8,10 +8,9 @@ NS="http://schemas.android.com/apk/res/android"
 ET.register_namespace("android",NS)
 A=lambda field:"{%s}%s"%(NS,field)
 p=argparse.ArgumentParser()
-p.add_argument("--legacy",required=True,type=Path)
 p.add_argument("--release-keystore",type=Path,default=None)
 arguments=p.parse_args()
-old=arguments.legacy/"app/src/main/java/com/christorng/androidcodextools"
+android_sources=Path(__file__).resolve().parent
 project=Path("src-tauri/gen/android/app")
 if not project.is_dir():
     raise SystemExit("Run tauri android init first")
@@ -21,26 +20,24 @@ names=["AlarmReceiver","AndroidNotifications","BackupJobService","BootReceiver",
        "CodexClient","SamplingJobService","ScheduleConfig","Scheduler",
        "SecureStore","UsageHistory"]
 for name in names:
-    # Stage maintained Scheduler with missed-anchor recovery; keep original repo read-only.
-    # UsageHistory retains corrected operator-observed Global Reset identification.
-    source=(Path("mobile/android")/(name+".java")) if name in ("UsageHistory","Scheduler","CodexClient","ScheduleConfig") else (old/(name+".java"))
-    # Rename user-visible strings only in staged copies; legacy source is read-only.
+    source=android_sources/(name+".java")
+    # Apply the display name to the staged copy.
     text=source.read_text(encoding="utf-8")
     text=text.replace("Codex Tools","Codex Credits").replace(
         "Codex-Tools/0.1 (+https://github.com/ChrisTorng/android-codex-tools)",
-        "CodexCredits/2.0.29 (+https://github.com/ChrisTorng/CodexCredits)")
+        "CodexCredits/2.0.30 (+https://github.com/ChrisTorng/CodexCredits)")
     if name=="Scheduler":
-        # Only staged Java is patched. Keep the pinned legacy repo read-only.
+        # Add the Banked Reset monitor hook to the staged copy.
         marker="            e.apply();\n            UsageHistory.recordSnapshot(c,snapshot(c));"
         if marker not in text:
             raise SystemExit("Background credits refresh hook has changed")
         text=text.replace(marker,
             "            e.apply();\n            BankedExpiryMonitor.check(c,credits);\n            UsageHistory.recordSnapshot(c,snapshot(c));",1)
     (out/(name+".java")).write_text(text,encoding="utf-8")
-(out/"BankedExpiryMonitor.java").write_bytes(Path("mobile/android/BankedExpiryMonitor.java").read_bytes())
-(out/"LegacyBridge.java").write_bytes(Path("mobile/android/LegacyBridge.java").read_bytes())
+(out/"BankedExpiryMonitor.java").write_bytes((android_sources/"BankedExpiryMonitor.java").read_bytes())
+(out/"LegacyBridge.java").write_bytes((android_sources/"LegacyBridge.java").read_bytes())
 # Required: Rust resolves LegacyBridge methods by exact JNI names at runtime.
-(project/"jni-keep.pro").write_bytes(Path("mobile/android/jni-keep.pro").read_bytes())
+(project/"jni-keep.pro").write_bytes((android_sources/"jni-keep.pro").read_bytes())
 activity=next(project.rglob("MainActivity.kt"),None)
 if activity is None:raise SystemExit("Missing generated MainActivity.kt")
 original=activity.read_text()
