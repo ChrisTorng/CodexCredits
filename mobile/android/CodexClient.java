@@ -82,6 +82,11 @@ final class CodexClient {
         ResetCredit(String id,String title,String description,String expiresAt){
             this.id=id;this.title=title;this.description=description;this.expiresAt=expiresAt;
         }
+        java.time.Instant expiry(){
+            try{return java.time.Instant.parse(expiresAt);}
+            catch(Exception e){return java.time.Instant.MIN;}
+        }
+        boolean active(){return expiry().isAfter(java.time.Instant.now());}
     }
 
     static final class ResetCredits {
@@ -90,7 +95,7 @@ final class CodexClient {
         ResetCredits(int count,List<ResetCredit> available){
             this.availableCount=count;this.available=available;
         }
-        ResetCredit first(){return available.isEmpty()?null:available.get(0);}
+        ResetCredit first(){for(ResetCredit c:available)if(c.active())return c;return null;}
     }
 
     static final class ResetResult {
@@ -183,6 +188,7 @@ final class CodexClient {
                         o.optString("expires_at","")));
             }
         }
+        available.sort(java.util.Comparator.comparing(ResetCredit::expiry));
         return new ResetCredits(count,available);
     }
 

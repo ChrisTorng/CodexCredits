@@ -68,8 +68,12 @@ pub fn sync_auth(value:&str)->Result<(),String>{call("syncAuth",&[value]).map(|_
 pub fn clear_auth()->Result<(),String>{call("clearAuth",&[]).map(|_|())}
 pub fn open_url(value:&str)->Result<(),String>{call("openUrl",&[value]).map(|_|())}
 pub fn sync_settings(value:&str)->Result<(),String>{call("syncSettings",&[value]).map(|_|())}
-pub fn arm_banked(armed:bool)->Result<(),String>{
-    call("armBanked",&[if armed{"arm"}else{"cancel"}]).map(|_|())
+pub fn arm_banked(id:Option<&str>)->Result<(),String>{
+    let action=id.map(|id|format!("arm:{id}")).unwrap_or_else(||"cancel".into());
+    call("armBanked",&[&action]).map(|_|())
+}
+pub fn consume_banked(partial:bool,id:&str)->Result<bool,String>{
+    Ok(call("consumeBanked",&[if partial{"true"}else{"false"},id])?.as_deref()==Some("true"))
 }
 pub fn banked_armed()->Result<bool,String>{
     Ok(call("bankedArmed",&[])?.as_deref()==Some("true"))

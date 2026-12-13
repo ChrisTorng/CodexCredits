@@ -97,7 +97,8 @@ public final class LegacyBridge {
     @Keep
     public static String nativeUsage(Context c){
         try {
-            CodexClient.Quota q=new CodexClient(c).getQuota();
+            CodexClient cli=new CodexClient(c);
+            CodexClient.Quota q=Scheduler.observeForegroundQuota(c,cli,cli.getQuota());
             JSONObject result=new JSONObject()
                 .put("five_hour",q.primary==null?JSONObject.NULL:q.primary.usedPercent)
                 .put("weekly",q.secondary==null?JSONObject.NULL:q.secondary.usedPercent)
@@ -173,6 +174,7 @@ public final class LegacyBridge {
             SecureStore s=new SecureStore(c);
             for(String key:new String[]{"access_token","refresh_token","account_id","expires_at_ms"})
                 s.put(key,null);
+            Scheduler.cancelArmedBankedReset(c);
             return "ok";
         }catch(Exception e){throw new IllegalStateException("Legacy auth removal failed",e);}
     }
@@ -285,9 +287,14 @@ public final class LegacyBridge {
     }
     @Keep
     public static String armBanked(Context c,String action){
-        if("arm".equals(action))Scheduler.armBankedReset(c);
+        if(action.startsWith("arm:"))Scheduler.armBankedReset(c,action.substring(4));
         else if("cancel".equals(action))Scheduler.cancelArmedBankedReset(c);
+        else throw new IllegalArgumentException("Invalid Banked Reset action");
         return "ok";
+    }
+    @Keep
+    public static String consumeBanked(Context c,String partial,String creditId){
+        return Boolean.toString(Scheduler.consumeResetCreditForUi(c,Boolean.parseBoolean(partial),creditId));
     }
     @Keep
     public static String bankedArmed(Context c){

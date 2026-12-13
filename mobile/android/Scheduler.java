@@ -291,17 +291,13 @@ final class Scheduler {
         return prefs(c).getBoolean(KEY_BANKED_ARMED,false);
     }
 
-    static void armBankedReset(Context c){
+    static void armBankedReset(Context c,String creditId){
         synchronized(BANKED_RESET_LOCK){
-            Snapshot s=snapshot(c);
-            if(s.resetAvailableCount<=0 || s.resetCreditId==null || s.resetCreditId.isEmpty()){
-                note(c,"無可用的 Banked Reset，無法待命");
-                return;
-            }
-            prefs(c).edit()
+            if(creditId==null || creditId.isEmpty())throw new IllegalArgumentException("沒有可用的 Banked Reset");
+            if(!prefs(c).edit()
                     .putBoolean(KEY_BANKED_ARMED,true)
-                    .putString(KEY_BANKED_ARMED_ID,s.resetCreditId)
-                    .commit();
+                    .putString(KEY_BANKED_ARMED_ID,creditId)
+                    .commit())throw new IllegalStateException("無法儲存 Banked Reset 待命");
             note(c,"Banked Reset 已待命：5h 或週用量用盡後自動使用一次");
             scheduleQuotaSampling(c);
         }
@@ -324,10 +320,27 @@ final class Scheduler {
                 (q.secondary!=null&&q.secondary.usedPercent>=99.999);
     }
 
+    private static boolean resetEligible(CodexClient.Quota q){
+        boolean coversFive=!q.plan.toLowerCase(Locale.ROOT).startsWith("pro");
+        return (coversFive && q.primary!=null && q.primary.usedPercent>20. && q.primary.usedPercent<=100.) ||
+                (q.secondary!=null && q.secondary.usedPercent>20. && q.secondary.usedPercent<=100.);
+    }
+
+    // Both foreground and background use the same native one-shot lock.
+    static CodexClient.Quota observeForegroundQuota(Context c,CodexClient cli,CodexClient.Quota q) throws Exception{
+        if(maybeConsumeArmedBankedReset(c,q))return cli.getQuota();
+        return q;
+    }
+
+    static boolean consumeResetCreditForUi(Context c,boolean partial,String creditId){
+        if(creditId==null || creditId.isEmpty())return false;
+        return consumeResetCreditInternal(c,partial,creditId,false);
+    }
+
     // Sampling runs independently of the normal 5-hour automatic-trigger mode.
     // At most one saved reset is redeemed for each explicit opt-in.
     private static boolean maybeConsumeArmedBankedReset(Context c,CodexClient.Quota q){
-        if(!isBankedResetArmed(c)||!quotaExhausted(q))return false;
+        if(!isBankedResetArmed(c)||!quotaExhausted(q)||!resetEligible(q))return false;
         synchronized(BANKED_RESET_LOCK){
             if(!isBankedResetArmed(c))return false;
             String id=prefs(c).getString(KEY_BANKED_ARMED_ID,"");
@@ -396,7 +409,7 @@ final class Scheduler {
                 String selected=p.getString(KEY_BANKED_ARMED_ID,"");
                 boolean stillAvailable=false;
                 for(CodexClient.ResetCredit item:credits.available){
-                    if(selected.equals(item.id)){stillAvailable=true;break;}
+                    if(item.active() && selected.equals(item.id)){stillAvailable=true;break;}
                 }
                 if(!stillAvailable){
                     synchronized(BANKED_RESET_LOCK){
@@ -438,11 +451,8 @@ final class Scheduler {
                 CodexClient.Quota live=cli.getQuota();
                 storeQuota(c,live,false);
                 boolean exhausted=quotaExhausted(live);
-                boolean used=exhausted ||
-                        (live.primary!=null&&live.primary.usedPercent>0.0001) ||
-                        (live.secondary!=null&&live.secondary.usedPercent>0.0001);
-                if(!(allowPartial?used:exhausted)){
-                    record(c,allowPartial?"Reset 未執行：沒有已使用的額度":
+                if(!resetEligible(live) || (!allowPartial&&!exhausted)){
+                    record(c,!resetEligible(live)?"Reset 未執行：不符合官方重置條件":
                             "Reset 未執行：5 小時與週用量都尚未用盡");
                     refreshResetCredits(c,cli,true);
                     return false;
@@ -451,7 +461,7 @@ final class Scheduler {
                 CodexClient.ResetCredits credits=cli.getResetCredits();
                 CodexClient.ResetCredit credit=null;
                 for(CodexClient.ResetCredit item:credits.available){
-                    if(requiredId==null || requiredId.equals(item.id)){
+                    if(item.active() && (requiredId==null || requiredId.equals(item.id))){
                         credit=item;
                         break;
                     }
@@ -478,24 +488,25 @@ final class Scheduler {
                 // A successful manual redemption also fulfills any armed request.
                 clearArmedBankedReset(c);
                 prefs(c).edit().putBoolean(KEY_PRIMARY_CONFIRMED,false).apply();
-                Thread.sleep(1_000L);
-
-                CodexClient.Quota fresh=cli.getQuota();
-                storeQuota(c,fresh,false);
-                refreshResetCredits(c,cli,true);
-                record(c,(automatic?"用盡後自動 Reset 完成":"Reset 完成")+
-                        " · "+result.windowsReset+" 個視窗");
-                UsageHistory.addEvent(c,"banked_reset",automatic?
-                        "Banked Reset（用盡後自動使用）":"Banked Reset（由 Codex Tools 使用）",
-                        "Codex Tools");
+                String detail=(automatic?"Banked Reset 用盡後自動使用":"Banked Reset 手動使用")+
+                        " · 重置 "+result.windowsReset+" 個視窗";
+                record(c,detail);
+                UsageHistory.addEvent(c,"banked_reset",detail,"Codex Credits");
+                try{
+                    Thread.sleep(1_000L);
+                    CodexClient.Quota fresh=cli.getQuota();
+                    storeQuota(c,fresh,false);
+                    refreshResetCredits(c,cli,true);
+                    if(MODE_AUTO.equals(mode(c)))scheduleAutoFromQuota(c,fresh);
+                    else if(MODE_CUSTOM.equals(mode(c)))scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
+                }catch(Exception e){record(c,"重置後更新用量失敗: "+safe(e));}
                 notifyNtfy(c,automatic?"Codex Banked Reset 自動完成":"Codex Reset 完成",
                         "已重置 "+result.windowsReset+" 個 usage window");
-
-                if(MODE_AUTO.equals(mode(c)))scheduleAutoFromQuota(c,fresh);
-                else if(MODE_CUSTOM.equals(mode(c)))scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
                 return true;
             }catch(Exception e){
-                record(c,(automatic?"自動 Reset":"Reset")+" 失敗: "+safe(e));
+                String error=(automatic?"自動 Banked Reset":"Banked Reset")+" 失敗: "+safe(e);
+                record(c,error);
+                UsageHistory.addEvent(c,"warning",error,"Codex Credits");
                 // Keep armed mode for a later sampling retry on transient failures.
                 return false;
             }
@@ -1392,12 +1403,13 @@ final class Scheduler {
         if(!new CodexClient(c).signedIn())return;
         JobScheduler js=(JobScheduler)c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         if(js==null)return;
-        long delay=samplingMinutes(c)*60_000L;
+        boolean armed=isBankedResetArmed(c);
+        long delay=(armed?2:samplingMinutes(c))*60_000L;
         JobInfo job=new JobInfo.Builder(SAMPLE_JOB_ID,
                 new ComponentName(c,SamplingJobService.class))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                 .setMinimumLatency(delay)
-                .setOverrideDeadline(delay+5*60_000L)
+                .setOverrideDeadline(delay+(armed?1:5)*60_000L)
                 .setPersisted(true)
                 .build();
         js.schedule(job);

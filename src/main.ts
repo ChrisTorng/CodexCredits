@@ -550,7 +550,7 @@ resetDialog.addEventListener("click",event=>{
  if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)resetDialog.close();
 });
 $("reset-cancel").onclick=()=>resetDialog.close();
-$("reset-arm").onclick=async()=>{try{await call("toggle_banked_armed");($("reset-dialog") as HTMLDialogElement).close();await load();}catch(e){toast(String(e));}};
+$("reset-arm").onclick=async()=>{try{await call("toggle_banked_armed");($("reset-dialog") as HTMLDialogElement).close();await load();if(snapshot?.armed)await refresh();}catch(e){toast(String(e));}};
 for(const [id,partial] of [["reset-exhausted",false],["reset-now",true]] as const){
  $(id).onclick=async()=>{
   const status=bankedResetEligibility(snapshot?.usage);
@@ -858,4 +858,7 @@ async function initialize(){
 }
 void initialize();
 // Refresh the local expiry countdown even when quota polling is idle.
-setInterval(()=>{if(snapshot)render();},60_000);
+setInterval(()=>{
+ if(snapshot)render();
+ if(snapshot?.armed&&!document.hidden)void refreshIfStale();
+},60_000);

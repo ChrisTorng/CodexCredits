@@ -94,7 +94,7 @@ fn snapshot(s:&State)->Snapshot{
   ntfy_status:s.ntfy_status.lock().unwrap().clone(),
   armed:{
     #[cfg(target_os="android")]
-    {android_bridge::banked_armed().unwrap_or_else(|_|s.armed.lock().unwrap().is_some())}
+    {android_bridge::banked_armed().unwrap_or(false)}
     #[cfg(not(target_os="android"))]
     {s.armed.lock().unwrap().is_some()}
    },
@@ -307,7 +307,9 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
  if check_credits{
   match api::fetch_credits(&access.token,access.account_id.as_deref()).await{
    Ok(c)=>{
+    #[cfg(not(target_os="android"))]
     let selected={s.armed.lock().unwrap().clone()};
+    #[cfg(not(target_os="android"))]
     if let Some(selected)=selected{
      if !c.available.iter().any(|x|x.id==selected){
       *s.armed.lock().unwrap()=None;
@@ -435,6 +437,7 @@ async fn trigger(s:&State,followups:u8,kind:&str)->Result<TriggerOutcome,String>
  replan(s);
  Ok(outcome)
 }
+#[cfg(not(target_os="android"))]
 async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<(),String>{
  let _action=s.action.lock().await;
  let current=refresh_internal(s,true).await?;
@@ -545,27 +548,43 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<()
  result
 }
 #[tauri::command]async fn banked_reset(app:AppHandle,s:tauri::State<'_,Arc<State>>,allow_partial:bool)->Result<Snapshot,String>{
+ #[cfg(target_os="android")]
+ {
+  let _action=s.action.lock().await;
+  let id=s.credits.lock().unwrap().as_ref()
+   .and_then(|credits|banked_reminder::nearest(credits,now()).map(|(credit,_)|credit.id.clone()))
+   .ok_or("沒有可用的 Banked Reset")?;
+  let applied=tokio::task::spawn_blocking(move||android_bridge::consume_banked(allow_partial,&id))
+   .await.map_err(|e|e.to_string())??;
+  let _=refresh_internal(&s,true).await;
+  let _=app.emit("credits:updated",());
+  if !applied{return Err("原選定的 Banked Reset 未使用；請檢查最新用量與歷程".into())}
+ }
+ #[cfg(not(target_os="android"))]
  consume(&s,allow_partial,None).await?;
  let _=app.emit("credits:updated",());Ok(snapshot(&s))
 }
 #[tauri::command]fn toggle_banked_armed(s:tauri::State<'_,Arc<State>>)->Result<Snapshot,String>{
- let previous=s.armed.lock().unwrap().clone();
- let next=if previous.is_some(){None}else{
+ #[cfg(target_os="android")]
+ let was_armed=android_bridge::banked_armed()?;
+ #[cfg(not(target_os="android"))]
+ let was_armed=s.armed.lock().unwrap().is_some();
+ let next=if was_armed{None}else{
   let credit=s.credits.lock().unwrap().as_ref()
    .and_then(|x|banked_reminder::nearest(x,now()).map(|(credit,_)|credit.id.clone()))
    .ok_or("沒有可用的 Banked Reset")?;
   Some(credit)
  };
- storage::set_meta(&s.db.lock().unwrap(),"banked_armed",next.as_deref())?;
  #[cfg(target_os="android")]
  {
-  android_bridge::arm_banked(next.is_some())?;
-  if next.is_some()&&!android_bridge::banked_armed()?{
-   storage::set_meta(&s.db.lock().unwrap(),"banked_armed",None)?;
-   return Err("Android 背景排程尚無可用的 Banked Reset，請先更新用量".into());
-  }
+  android_bridge::arm_banked(next.as_deref())?;
+  storage::set_meta(&s.db.lock().unwrap(),"banked_armed",None)?;
  }
- *s.armed.lock().unwrap()=next.clone();
+ #[cfg(not(target_os="android"))]
+ {
+  storage::set_meta(&s.db.lock().unwrap(),"banked_armed",next.as_deref())?;
+  *s.armed.lock().unwrap()=next.clone();
+ }
  record(&s,"banked_reset",if next.is_some(){"Banked Reset 用盡後自動使用一次 · 已待命"}else{"取消 Banked Reset 待命"});
  Ok(snapshot(&s))
 }
@@ -814,6 +833,7 @@ pub fn run(){
   let cached_usage=storage::restore_usage(&db);
   let cached_credits=storage::get_cached::<api::Credits>(&db,"last_credits");
   let cached_global=storage::get_cached::<api::Global>(&db,"last_global");
+  #[cfg(not(target_os="android"))]
   let armed=storage::get_meta(&db,"banked_armed");
   let recovery=storage::get_cached::<engine::Recovery>(&db,"missed_anchor_recovery_v1");
   let pending=storage::get_cached::<engine::PendingVerification>(&db,"five_pending_verification_v1");
@@ -828,7 +848,7 @@ pub fn run(){
    let recovery_done=storage::get_meta(&db,"missed_anchor_recovery_done")
    .and_then(|v|v.parse::<i64>().ok()).unwrap_or(0);
   #[cfg(target_os="android")]
-  let armed=if android_bridge::banked_armed().unwrap_or(false){Some("android-native".into())}else{armed};
+  let armed={let _=storage::set_meta(&db,"banked_armed",None);None};
   let state=Arc::new(State{
    app:handle.clone(),db:Mutex::new(db),settings:Mutex::new(settings),usage:Mutex::new(cached_usage),
    credits:Mutex::new(cached_credits),global:Mutex::new(cached_global),last_credits:Mutex::new(0),last_global:Mutex::new(0),
@@ -886,7 +906,7 @@ pub fn run(){
       let usage=state.usage.lock().unwrap().clone();
       tray_status::refresh(&handle,usage.as_ref());
     }
-    let interval=state.settings.lock().unwrap().sampling_minutes.clamp(10,60) as i64*60;
+    let interval=if state.armed.lock().unwrap().is_some(){120}else{state.settings.lock().unwrap().sampling_minutes.clamp(10,60) as i64*60};
     if now()-last_sample>=interval{
      last_sample=now();
      if token().is_ok(){
