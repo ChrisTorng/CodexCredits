@@ -11,8 +11,11 @@ assert android["productName"]=="Codex Credits"
 assert android["identifier"]=="com.christorng.androidcodextools"
 assert windows["identifier"]=="com.christorng.codexcredits"
 assert windows["productName"]=="CodexCredits"
-assert android["version"]==windows["version"]=="2.0.30"
-assert android["bundle"]["android"]["versionCode"]==2000030
+version=json.loads(read("package.json"))["version"]
+major,minor,patch=map(int,version.split("."))
+assert android["version"]==windows["version"]==version
+assert android["bundle"]["android"]["versionCode"]==major*1000000+minor*1000+patch
+assert f'version = "{version}"' in read("src-tauri/Cargo.toml")
 assert windows["app"]["windows"][0]["title"]=="Codex Credits"
 assert windows["bundle"]["windows"]["nsis"]["installerHooks"]=="nsis/install-hooks.nsh"
 assert windows["bundle"]["windows"]["nsis"]["installerIcon"]=="icons/icon.ico"
