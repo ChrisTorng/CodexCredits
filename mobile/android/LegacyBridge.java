@@ -94,23 +94,26 @@ public final class LegacyBridge {
         }
     }
 
+    private static JSONObject quotaJson(Scheduler.Snapshot s) throws Exception {
+        if(s.lastCheckMs<=0)return null;
+        return new JSONObject()
+            .put("five_hour",s.primaryActive?s.primaryUsed:JSONObject.NULL)
+            .put("weekly",s.secondaryActive?s.secondaryUsed:JSONObject.NULL)
+            .put("five_reset",s.primaryActive&&s.primaryResetMs>0?
+                java.time.Instant.ofEpochMilli(s.primaryResetMs).toString():JSONObject.NULL)
+            .put("weekly_reset",s.secondaryActive&&s.secondaryResetMs>0?
+                java.time.Instant.ofEpochMilli(s.secondaryResetMs).toString():JSONObject.NULL)
+            .put("plan",s.plan).put("allowed",s.allowed).put("limit_reached",s.limitReached)
+            .put("primary_confirmed",s.primaryConfirmed)
+            .put("checked_at",java.time.Instant.ofEpochMilli(s.lastCheckMs).toString());
+    }
+
     @Keep
     public static String nativeUsage(Context c){
         try {
             CodexClient cli=new CodexClient(c);
-            CodexClient.Quota q=Scheduler.observeForegroundQuota(c,cli,cli.getQuota());
-            JSONObject result=new JSONObject()
-                .put("five_hour",q.primary==null?JSONObject.NULL:q.primary.usedPercent)
-                .put("weekly",q.secondary==null?JSONObject.NULL:q.secondary.usedPercent)
-                .put("five_reset",q.primary==null || q.primary.resetAt<=0?JSONObject.NULL:
-                    java.time.Instant.ofEpochSecond(q.primary.resetAt).toString())
-                .put("weekly_reset",q.secondary==null || q.secondary.resetAt<=0?JSONObject.NULL:
-                    java.time.Instant.ofEpochSecond(q.secondary.resetAt).toString())
-                .put("plan",q.plan)
-                .put("allowed",q.allowed)
-                .put("limit_reached",q.limitReached)
-                .put("primary_confirmed",false)
-                .put("checked_at",java.time.Instant.now().toString());
+            Scheduler.observeForegroundQuota(c,cli,cli.getQuota());
+            JSONObject result=quotaJson(Scheduler.snapshot(c));
             return result.toString();
         }catch(Exception e){
             try{return new JSONObject().put("error",authFailure(e)).toString();}
@@ -164,7 +167,7 @@ public final class LegacyBridge {
             secure.put("expires_at_ms",Long.toString(value.getLong("expires_at")*1000L));
             // A first-time login may happen after MainActivity.onCreate. Without this,
             // the native sampling job remains absent until the next app restart.
-            Scheduler.scheduleQuotaSampling(c);
+            Scheduler.ensureQuotaSampling(c);
             return "ok";
         }catch(Exception e){throw new IllegalStateException("Legacy auth synchronization failed",e);}
     }
@@ -195,6 +198,8 @@ public final class LegacyBridge {
             String legacyMode="auto".equals(mode)?"auto_reset":mode;
             if(!"off".equals(legacyMode)&&!"auto_reset".equals(legacyMode)&&!"custom".equals(legacyMode))
                 throw new IllegalArgumentException("Unsupported scheduling mode");
+            String oldMode=Scheduler.mode(c);
+            int oldSampling=Scheduler.samplingMinutes(c);
             e.putString("scheduler_mode",legacyMode);
             e.remove("scheduler_enabled");
             e.putInt("sample_interval_minutes",s.optInt("sampling_minutes",10));
@@ -225,11 +230,14 @@ public final class LegacyBridge {
             String oldOverrides=p.getString("schedule_day_overrides_v2","");
             e.putString("schedule_day_overrides_v2",converted.toString());
             if(!e.commit())throw new IllegalStateException("SharedPreferences commit failed");
-            if(!oldPolicy.equals(policy)||!oldWeekly.equals(newWeekly)
-                    ||!oldOverrides.equals(converted.toString()))
-                {Scheduler.clearRecovery(c);Scheduler.clearDailyResume(c);}
-            Scheduler.setMode(c,legacyMode);
-            Scheduler.scheduleQuotaSampling(c);
+            boolean planChanged=!oldMode.equals(legacyMode)||!oldPolicy.equals(policy)
+                    ||!oldWeekly.equals(newWeekly)||!oldOverrides.equals(converted.toString());
+            if(planChanged){
+                Scheduler.resetPlannedSchedule(c);
+                Scheduler.setMode(c,legacyMode);
+            }else Scheduler.repairBackgroundSchedule(c);
+            if(oldSampling!=Scheduler.samplingMinutes(c))Scheduler.scheduleQuotaSampling(c);
+            else Scheduler.ensureQuotaSampling(c);
             return "ok";
         }catch(Exception ex){throw new IllegalStateException("Legacy scheduler synchronization failed",ex);}
     }
@@ -260,8 +268,19 @@ public final class LegacyBridge {
             android.os.PowerManager power=(android.os.PowerManager)
                 c.getSystemService(Context.POWER_SERVICE);
             boolean exempt=power!=null && power.isIgnoringBatteryOptimizations(c.getPackageName());
+            android.app.ActivityManager activity=(android.app.ActivityManager)c.getSystemService(Context.ACTIVITY_SERVICE);
             return new JSONObject()
                 .put("exact_alarm",Scheduler.canExact(c))
+                .put("exact_alarm_supported",android.os.Build.VERSION.SDK_INT>=31)
+                .put("background_restricted",android.os.Build.VERSION.SDK_INT>=28&&activity!=null?
+                    activity.isBackgroundRestricted():JSONObject.NULL)
+                .put("power_save",power!=null&&power.isPowerSaveMode())
+                .put("last_alarm_received",Scheduler.lastAlarmReceived(c))
+                .put("last_backup_received",Scheduler.lastBackupReceived(c))
+                .put("last_sampling_ms",Scheduler.lastSamplingAttempt(c))
+                .put("sampling_job_pending",Scheduler.samplingJobPending(c))
+                .put("backup_job_pending",Scheduler.backupJobPending(c))
+                .put("usage",new CodexClient(c).signedIn()?quotaJson(Scheduler.snapshot(c)):JSONObject.NULL)
                 .put("battery_exempt",exempt)
                 .put("next_alarm_ms",Scheduler.next(c))
                 .put("next_alarm_reason",Scheduler.nextReason(c))
@@ -282,7 +301,13 @@ public final class LegacyBridge {
             default: throw new IllegalArgumentException("Unsupported settings destination");
         }
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        c.startActivity(i);
+        try{c.startActivity(i);}
+        catch(android.content.ActivityNotFoundException | SecurityException e){
+            Intent fallback=new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:"+c.getPackageName()));
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            c.startActivity(fallback);
+        }
         return "ok";
     }
     @Keep

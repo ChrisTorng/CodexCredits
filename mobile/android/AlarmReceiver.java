@@ -3,30 +3,25 @@ package com.christorng.androidcodextools;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.os.PowerManager;
+import android.os.Build;
 
 public class AlarmReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context c,Intent i){
+        final long expected=i.getLongExtra("expected_when",Scheduler.next(c));
+        if(!Scheduler.isCurrentDueEvent(c,expected))return;
         Scheduler.markAlarmReceived(c);
-        final PendingResult pending=goAsync();
-
-        PowerManager pm=(PowerManager)c.getSystemService(Context.POWER_SERVICE);
-        final PowerManager.WakeLock wakeLock=pm.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "AndroidCodexTools:AlarmWork");
-        wakeLock.setReferenceCounted(false);
-        wakeLock.acquire(90_000L);
-
-        new Thread(()->{
+        // Never keep goAsync() open during multi-stage HTTP calls. Android
+        // permits a foreground service for a user-specified exact alarm.
+        if(Scheduler.canExact(c)){
             try{
-                Scheduler.onAlarm(c.getApplicationContext());
-            }catch(Throwable t){
-                Scheduler.note(c.getApplicationContext(),
-                        "Alarm 執行例外: "+t.getClass().getSimpleName()+": "+String.valueOf(t.getMessage()));
-            }finally{
-                if(wakeLock.isHeld())wakeLock.release();
-                pending.finish();
+                Intent work=new Intent(c,AlarmWorkService.class).putExtra("expected_when",expected);
+                if(Build.VERSION.SDK_INT>=26)c.startForegroundService(work);
+                else c.startService(work);
+                return;
+            }catch(RuntimeException denied){
+                Scheduler.note(c,"系統未允許直接排程工作，改交保底 Job");
             }
-        },"codex-alarm").start();
+        }
+        Scheduler.enqueueImmediateAlarmJob(c,expected);
     }
 }

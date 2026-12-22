@@ -1,0 +1,19 @@
+package com.christorng.androidcodextools;
+
+public final class ScheduleDeliveryTest {
+    private static void require(boolean ok,String name){
+        if(!ok)throw new AssertionError(name);
+    }
+    public static void main(String[] args){
+        long h=3600000L,a=100*h;
+        require(ScheduleDelivery.isDue(a,a,a),"exact");
+        require(!ScheduleDelivery.isDue(a,a+5*h,a),"stale alarm/backup");
+        require(!ScheduleDelivery.isDue(a,a,a-60_000),"early delivery");
+        require(!ScheduleDelivery.isDue(0,a,a),"missing identity");
+        require(ScheduleDelivery.nextContinuationIndex(a,3,a+31*60000,a+24*h)==1,"06:31 chooses 11:00 after missed 06:00");
+        require(ScheduleDelivery.nextContinuationIndex(a,3,a+6*h,a+24*h)==2,"missed 11:00 chooses 16:00");
+        require(ScheduleDelivery.nextContinuationIndex(a,3,a+16*h,a+24*h)==-1,"all past no extra trigger");
+        require(ScheduleDelivery.nextContinuationIndex(a,3,a+31*60000,a+8*h)==-1,"don't block independent next anchor");
+        System.out.println("8 scheduler delivery checks passed");
+    }
+}

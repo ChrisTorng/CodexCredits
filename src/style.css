@@ -169,3 +169,5 @@ button.primary{color:#fff;background:var(--blue);border-color:var(--blue)}
 .day-resume-row .note{margin:2px 0 0}
 .rule-kind{min-width:92px;max-width:120px;min-height:36px}
 .day-resume-row[hidden],.rule-card[hidden],.rule-chain[hidden],.time-input[hidden]{display:none!important}
+
+#account[hidden],#android-exact[hidden],#android-battery[hidden]{display:none}

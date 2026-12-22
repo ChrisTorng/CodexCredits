@@ -160,10 +160,51 @@ export function eventConfirmedFiveHourWindows(
  const found:FiveHourWindow[]=[];
  for(const e of events){
   if(e.kind!=="trigger"||!e.detail.includes("5h 視窗啟動已確認"))continue;
-  const at=Date.parse(e.at);
+  const observedAt=Date.parse(e.at);
+  const reported=e.detail.match(/reset=(\d{4}-\d{2}-\d{2}T[^\s)]+)/);
+  const reset=reported?Date.parse(reported[1]):NaN;
+  const at=valid(reset)&&reset>observedAt&&reset-observedAt<=FIVE_HOUR_MS+RESET_TOLERANCE?reset-FIVE_HOUR_MS:observedAt;
   if(!valid(at)||at>now||at<now-31*24*3600000)continue;
   if(observed.some(w=>Math.abs(w.start-at)<10*60000 || (w.start<=at&&at<w.end)))continue;
   found.push({start:at,end:at+FIVE_HOUR_MS,estimated:true});
  }
  return interruptAtNextReset(found);
+}
+
+/** Render only real observation points. Unconfirmed idle values are grey,
+ * not an active 5h window. Gaps and server resets never get connecting lines. */
+export type HistoryLinePoint=[number,number|null];
+export function historyObservationLines(
+ samples:readonly QuotaHistorySample[],windows:readonly FiveHourWindow[],
+ start:number,end:number,samplingMinutes:number
+):{active:HistoryLinePoint[];idle:HistoryLinePoint[];weekly:HistoryLinePoint[]}{
+ const out:{active:HistoryLinePoint[];idle:HistoryLinePoint[];weekly:HistoryLinePoint[]}={active:[],idle:[],weekly:[]};
+ const maxGap=Math.max(30,samplingMinutes*2)*60_000;
+ let previous:QuotaHistorySample|undefined;
+ const rows=samples.filter(s=>{const t=millis(s.at);return valid(t)&&t>=start&&t<end;})
+  .sort((a,b)=>millis(a.at)-millis(b.at));
+ const remaining=(n:number|null|undefined)=>typeof n==="number"&&Number.isFinite(n)?Math.max(0,Math.min(100,100-n)):null;
+ const changed=(a:string|null|undefined,b:string|null|undefined)=>
+  !!a&&!!b&&Math.abs(millis(a)-millis(b))>RESET_TOLERANCE;
+ for(const s of rows){
+  const at=millis(s.at),prev=previous?millis(previous.at):0;
+  const gap=previous&&at-prev>maxGap;
+  if(gap||(previous&&changed(previous.five_reset,s.five_reset))){
+   const between=(prev+at)/2;
+   out.active.push([between,null]);out.idle.push([between,null]);
+  }
+  if(gap||(previous&&changed(previous.weekly_reset,s.weekly_reset)))out.weekly.push([(prev+at)/2,null]);
+  const actual=remaining(s.five_hour);
+  const reset=millis(s.five_reset);
+  // Relate a 0% used sample to confirmed server window evidence, not just a
+  // configured 06:00 guide. The reset must agree, including event evidence.
+  const active=actual!==null&&((s.five_hour??0)>0.05||windows.some(w=>
+   at>=w.start-RESET_TOLERANCE&&at<w.end&&valid(reset)&&
+   Math.abs(reset-(('nominalEnd' in w&&typeof w.nominalEnd==="number")?w.nominalEnd:w.end))<=RESET_TOLERANCE));
+  out.active.push([at,active?actual:null]);
+  out.idle.push([at,active?null:actual]);
+  out.weekly.push([at,remaining(s.weekly)]);
+  previous=s;
+ }
+ return out;
 }

@@ -16,7 +16,6 @@ final class UsageHistory {
     private static final String KEY_EVENTS="usage_history_events_v1";
     private static final long KEEP_MS=8L*24*60*60_000L;
     private static final String RESET_API="https://codex-reset.com/api/timeline";
-    private static final String RESET_FORECAST_API="https://codex-reset.com/api/forecast";
     private static final String KEY_GLOBAL_STATS="global_reset_stats_v1";
     private static final String KEY_GLOBAL_STATS_AT="global_reset_stats_at_v1";
 
@@ -116,24 +115,7 @@ final class UsageHistory {
         if(!force&&now-lastCheck<6*60*60_000L)return;
         try{
             CodexClient cli=new CodexClient(c);
-            String forecastRaw=cli.getPublicJson(
-                    RESET_FORECAST_API,
-                    "CodexCredits/2.0.12 (+https://github.com/ChrisTorng/CodexCredits)");
-            JSONObject forecast=new JSONObject(forecastRaw);
-
             long lastReset=0;
-            String lastResetText=forecast.optString("last_reset_at","");
-            if(!lastResetText.isEmpty())lastReset=Instant.parse(lastResetText).toEpochMilli();
-            double age=forecast.optDouble("age_days",
-                    lastReset>0?(now-lastReset)/(24d*60*60_000d):0);
-
-            int p24=-1,p48=-1;
-            JSONObject probs=forecast.optJSONObject("probabilities");
-            if(probs!=null){
-                p24=probs.optInt("rounded_24h",-1);
-                p48=probs.optInt("rounded_48h",-1);
-            }
-
             String timelineRaw=cli.getPublicJson(
                     RESET_API,
                     "CodexCredits/2.0.12 (+https://github.com/ChrisTorng/CodexCredits)");
@@ -146,14 +128,21 @@ final class UsageHistory {
                     if(o==null)continue;
                     if(!"reset".equalsIgnoreCase(o.optString("group","")))continue;
                     if(!"announced".equalsIgnoreCase(o.optString("announcement_state","")))continue;
+                    if(!o.optBoolean("confirmed",false))continue;
+                    if(!"reset_observed".equals(o.optString("observation_result",""))&&
+                       !("archive".equals(o.optString("source",""))&&"high".equals(o.optString("confidence",""))))continue;
                     String ts=o.optString("effective_at","");
+                    if(ts.isEmpty())ts=o.optString("observed_at","");
                     if(ts.isEmpty())ts=o.optString("announced_at","");
                     if(ts.isEmpty())continue;
                     try{resets.add(Instant.parse(ts).toEpochMilli());}catch(Exception ignored){}
                 }
             }
-            resets.sort(Long::compareTo);
-            if(lastReset<=0&&!resets.isEmpty())lastReset=resets.get(resets.size()-1);
+            resets=new ArrayList<>(new java.util.TreeSet<>(resets));
+            resets.removeIf(t->t>now);
+            if(resets.isEmpty())return;
+            lastReset=resets.get(resets.size()-1);
+            double age=(now-lastReset)/(24d*60*60_000d);
 
             List<Double> gaps=new ArrayList<>();
             // Use recent verified resets only so the estimate adapts to current cadence.
@@ -170,16 +159,16 @@ final class UsageHistory {
                 int n=gaps.size();
                 median=n%2==1?gaps.get(n/2):(gaps.get(n/2-1)+gaps.get(n/2))/2d;
             }
-            long estimate=lastReset>0&&median>0?lastReset+(long)(median*24d*60*60_000d):0;
+
 
             JSONObject out=new JSONObject()
                     .put("last",lastReset)
                     .put("age",age)
                     .put("avg",avg)
                     .put("median",median)
-                    .put("p24",p24)
-                    .put("p48",p48)
-                    .put("estimate",estimate);
+                    .put("p24",-1)
+                    .put("p48",-1)
+                    .put("estimate",0);
             prefs(c).edit()
                     .putString(KEY_GLOBAL_STATS,out.toString())
                     .putLong(KEY_GLOBAL_STATS_AT,now)

@@ -51,6 +51,7 @@ struct Snapshot{
  projected_busy_until:Option<i64>,
  error:Option<String>,
  signed_in:bool,
+ refresh_in_progress:bool,
 }
 fn now()->i64{chrono::Utc::now().timestamp()}
 fn token()->Result<String,String>{credentials::load()}
@@ -112,6 +113,7 @@ fn snapshot(s:&State)->Snapshot{
   },
   error:s.error.lock().unwrap().clone(),
   signed_in:token().is_ok(),
+  refresh_in_progress:s.updating.try_lock().is_err(),
  }
 }
 #[cfg(all(test,not(target_os="android")))]
@@ -293,16 +295,21 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
  let mut value=api::fetch_usage(&access.token,access.account_id.as_deref()).await?;
  let before=s.usage.lock().unwrap().clone();
  let confirmed_reset=storage::get_meta(&s.db.lock().unwrap(),"five_trigger_verified_reset_v2");
- value.primary_confirmed=confirmed_primary_at(&value,before.as_ref(),confirmed_reset.as_ref(),now());
+ value.primary_confirmed=value.primary_confirmed||confirmed_primary_at(&value,before.as_ref(),confirmed_reset.as_ref(),now());
  {
   let db=s.db.lock().unwrap();
+  #[cfg(not(target_os="android"))]
   storage::add_sample(&db,value.five_hour,value.weekly,value.five_reset.as_deref(),value.weekly_reset.as_deref())?;
+  #[cfg(target_os="android")]
+  legacy::sync_native(&db)?;
    storage::save_cached(&db,"last_usage",&value)?;
   let _=storage::cleanup(&db,s.settings.lock().unwrap().retention_days);
  }
  *s.usage.lock().unwrap()=Some(value.clone());
  *s.error.lock().unwrap()=None;
  replan(s);
+ // The actual quota is available even if ancillary metadata is slow.
+ let _=s.app.emit("credits:updated",());
  let check_credits={let last=s.last_credits.lock().unwrap();force_aux||now()-*last>=1800};
  if check_credits{
   match api::fetch_credits(&access.token,access.account_id.as_deref()).await{
@@ -603,6 +610,27 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<()
  Ok("已送出測試通知".into())
 }
 #[tauri::command]fn get_local_state(s:tauri::State<'_,Arc<State>>)->Result<LocalState,String>{
+ // Restore the most recent native background observation without making
+ // a network request. Never replace newer foreground data or import after sign-out.
+ #[cfg(target_os="android")]
+ if token().is_ok(){
+  if let Ok(platform)=android_bridge::platform_status(){
+   if let Ok(candidate)=serde_json::from_value::<api::Usage>(platform["usage"].clone()){
+    let stamp=chrono::DateTime::parse_from_rfc3339(&candidate.checked_at).ok();
+    let restored={
+     let mut usage=s.usage.lock().unwrap();
+     let old=usage.as_ref().and_then(|u|chrono::DateTime::parse_from_rfc3339(&u.checked_at).ok());
+     if stamp.as_ref().is_some_and(|b|old.as_ref().is_none_or(|a|b>a)){
+      *usage=Some(candidate.clone());true
+     }else{false}
+    };
+    if restored{
+     let _=storage::save_cached(&s.db.lock().unwrap(),"last_usage",&candidate);
+     *s.error.lock().unwrap()=None;
+    }
+   }
+  }
+ }
  let (history,events)={
   let db=s.db.lock().unwrap();
   #[cfg(target_os="android")]

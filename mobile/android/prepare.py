@@ -16,8 +16,8 @@ if not project.is_dir():
     raise SystemExit("Run tauri android init first")
 out=project/"src/main/java/com/christorng/androidcodextools"
 out.mkdir(parents=True,exist_ok=True)
-names=["AlarmReceiver","AndroidNotifications","BackupJobService","BootReceiver",
-       "CodexClient","SamplingJobService","ScheduleConfig","Scheduler",
+names=["AlarmReceiver","AlarmWorkService","AndroidNotifications","BackupJobService","BootReceiver",
+       "CodexClient","SamplingJobService","ScheduleConfig","ScheduleDelivery","Scheduler",
        "SecureStore","UsageHistory"]
 for name in names:
     source=android_sources/(name+".java")
@@ -25,7 +25,7 @@ for name in names:
     text=source.read_text(encoding="utf-8")
     text=text.replace("Codex Tools","Codex Credits").replace(
         "Codex-Tools/0.1 (+https://github.com/ChrisTorng/android-codex-tools)",
-        "CodexCredits/2.0.31 (+https://github.com/ChrisTorng/CodexCredits)")
+        "CodexCredits/2.0.32 (+https://github.com/ChrisTorng/CodexCredits)")
     if name=="Scheduler":
         # Add the Banked Reset monitor hook to the staged copy.
         marker="            e.apply();\n            UsageHistory.recordSnapshot(c,snapshot(c));"
@@ -64,10 +64,15 @@ class MainActivity : TauriActivity() {
         }
         ViewCompat.requestApplyInsets(root)
         AndroidNotifications.ensureChannel(this)
-        Scheduler.scheduleQuotaSampling(this)
+        Scheduler.ensureQuotaSampling(this)
         // Restore missed-anchor recovery on upgrade/foreground even if the
         // previous native alarm had already been skipped.
-        Scheduler.reschedule(this)
+        Scheduler.repairBackgroundSchedule(this)
+    }
+    override fun onResume() {
+        super.onResume()
+        Scheduler.ensureQuotaSampling(this)
+        Scheduler.repairBackgroundSchedule(this)
     }
 }
 """)
@@ -75,7 +80,7 @@ manifest=project/"src/main/AndroidManifest.xml"
 tree=ET.parse(manifest)
 root=tree.getroot()
 perms=["INTERNET","ACCESS_NETWORK_STATE","POST_NOTIFICATIONS","RECEIVE_BOOT_COMPLETED",
-       "WAKE_LOCK","SCHEDULE_EXACT_ALARM"]
+       "WAKE_LOCK","SCHEDULE_EXACT_ALARM","FOREGROUND_SERVICE","FOREGROUND_SERVICE_DATA_SYNC"]
 for permission in perms:
     name="android.permission."+permission
     if not any(e.tag=="uses-permission" and e.get(A("name"))==name for e in root):
@@ -121,6 +126,8 @@ for name in ("AlarmReceiver","BootReceiver"):
 for name in ("BackupJobService","SamplingJobService"):
     ET.SubElement(app,"service",{A("name"):"."+name,A("exported"):"false",
         A("permission"):"android.permission.BIND_JOB_SERVICE"})
+ET.SubElement(app,"service",{A("name"):".AlarmWorkService",A("exported"):"false",
+    A("foregroundServiceType"):"dataSync"})
 tree.write(manifest,encoding="utf-8",xml_declaration=True)
 
 gradle=project/"build.gradle.kts"

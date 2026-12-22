@@ -58,6 +58,10 @@ final class Scheduler {
     private static final String KEY_PRIMARY_CONFIRMED="quota_primary_confirmed";
     private static final String KEY_LAST_ALARM_RECEIVED="last_alarm_received";
     private static final String KEY_LAST_BACKUP_RECEIVED="last_backup_received";
+    private static final String KEY_LAST_SAMPLING_ATTEMPT="last_sampling_attempt_ms";
+    private static final java.util.concurrent.atomic.AtomicBoolean ALARM_RUNNING=
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final long DELIVERY_GRACE_MS=ScheduleDelivery.GRACE_MS;
     private static final String KEY_RESET_AVAILABLE="reset_available_count";
     private static final String KEY_RESET_CREDIT_ID="reset_credit_id";
     private static final String KEY_RESET_TITLE="reset_credit_title";
@@ -103,6 +107,7 @@ final class Scheduler {
     private static final long RESET_GRACE_MS=15_000L;
     private static final int REQUEST_CODE=1001;
     private static final int BACKUP_JOB_ID=2101;
+    private static final int ALARM_JOB_ID=2102;
     private static final int SAMPLE_JOB_ID=2201;
     private static final long BACKUP_DELAY_MS=90_000L;
     private static final long BACKUP_DEADLINE_EXTRA_MS=8*60_000L;
@@ -151,6 +156,8 @@ final class Scheduler {
         if(p.contains(KEY_MODE))return p.getString(KEY_MODE,MODE_OFF);
         return p.getBoolean("scheduler_enabled",false)?MODE_AUTO:MODE_OFF;
     }
+
+    static void resetPlannedSchedule(Context c){clearChain(c);clearRecovery(c);clearDailyResume(c);cancelAlarm(c);}
 
     static void setMode(Context c,String mode){
         prefs(c).edit().putString(KEY_MODE,mode).remove("scheduler_enabled").apply();
@@ -269,6 +276,16 @@ final class Scheduler {
         }
         sendNtfyOnly(c,"Codex Tools 測試","ntfy 通知測試成功");
     }
+    static long lastSamplingAttempt(Context c){return prefs(c).getLong(KEY_LAST_SAMPLING_ATTEMPT,0);}
+    private static boolean jobPending(Context c,int id){
+        JobScheduler js=(JobScheduler)c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+        return js!=null&&js.getPendingJob(id)!=null;
+    }
+    static boolean samplingJobPending(Context c){return jobPending(c,SAMPLE_JOB_ID);}
+    static boolean backupJobPending(Context c){return jobPending(c,BACKUP_JOB_ID)||jobPending(c,ALARM_JOB_ID);}
+    static void ensureQuotaSampling(Context c){
+        if(!samplingJobPending(c))scheduleQuotaSampling(c);
+    }
     static String lastAlarmReceived(Context c){return prefs(c).getString(KEY_LAST_ALARM_RECEIVED,"—");}
     static String lastBackupReceived(Context c){return prefs(c).getString(KEY_LAST_BACKUP_RECEIVED,"—");}
     static void markAlarmReceived(Context c){
@@ -328,7 +345,10 @@ final class Scheduler {
 
     // Both foreground and background use the same native one-shot lock.
     static CodexClient.Quota observeForegroundQuota(Context c,CodexClient cli,CodexClient.Quota q) throws Exception{
-        if(maybeConsumeArmedBankedReset(c,q))return cli.getQuota();
+        if(maybeConsumeArmedBankedReset(c,q))q=cli.getQuota();
+        storeQuota(c,q,false);
+        ensureQuotaSampling(c);
+        reconcileAfterQuota(c,q);
         return q;
     }
 
@@ -362,9 +382,8 @@ final class Scheduler {
             if(maybeConsumeArmedBankedReset(c,q))q=cli.getQuota();
             UsageHistory.refreshGlobalResetStats(c,false);
             if(logEvent)record(c,quotaHistorySummary(q));
-            scheduleQuotaSampling(c);
-            if(MODE_AUTO.equals(mode(c)))scheduleAutoFromQuota(c,q);
-            else if(MODE_CUSTOM.equals(mode(c)))scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
+            ensureQuotaSampling(c);
+            reconcileAfterQuota(c,q);
         }catch(Exception e){
             if(logEvent)record(c,"更新用量失敗: "+safe(e));
         }
@@ -530,7 +549,23 @@ final class Scheduler {
         }
     }
 
-    static void onAlarm(Context c){
+    static boolean isCurrentDueEvent(Context c,long expectedWhen){
+        return enabled(c)&&ScheduleDelivery.isDue(expectedWhen,next(c),System.currentTimeMillis());
+    }
+    static void onAlarm(Context c,long expectedWhen,String source){
+        if(!isCurrentDueEvent(c,expectedWhen))return;
+        synchronized(Scheduler.class){
+            if(Math.abs(next(c)-expectedWhen)>2_000L||!ALARM_RUNNING.compareAndSet(false,true))return;
+        }
+        try{
+            UsageHistory.addEvent(c,"scheduler","已收到排程：原定 "+formatTime(expectedWhen),source);
+            // A delayed anchor must respect the user's missed-anchor policy.
+            if(handleLateAnchor(c,System.currentTimeMillis()))return;
+            runScheduledEvent(c);
+        }finally{ALARM_RUNNING.set(false);}
+    }
+
+    private static void runScheduledEvent(Context c){
         String m=mode(c);
         if(MODE_OFF.equals(m)){cancelAlarm(c);return;}
         String kind=prefs(c).getString(KEY_NEXT_KIND,MODE_AUTO.equals(m)?EVENT_AUTO:EVENT_ANCHOR);
@@ -700,6 +735,7 @@ final class Scheduler {
                 prefs(c).edit().remove(KEY_CHAIN_VERIFY_RESET).remove(KEY_CHAIN_VERIFY_AT).apply();
                 if(observed.primaryConfirmed&&Math.abs(observed.primaryResetMs-expectedReset)<=20_000L){
                     remaining--;
+                    recordConfirmedWindow(c,observed.primaryResetMs);
                     record(c,"已確認上一個 5h 自動接續"+(remaining>0?"，尚餘 "+remaining+" 次":""));
                     startChainFrom(c,q,remaining);
                     scheduleNextCustom(c,now+1_000L);
@@ -815,6 +851,72 @@ final class Scheduler {
                 .remove(KEY_CHAIN_VERIFY_RESET).remove(KEY_CHAIN_VERIFY_AT).apply();
     }
 
+    /**
+     * Reconcile OS jobs without replacing an already due alarm in a concurrent
+     * sample or on app resume. Never post a trigger from this method.
+     */
+    static synchronized void repairBackgroundSchedule(Context c){
+        if(ALARM_RUNNING.get())return;
+        if(!enabled(c)){cancelAlarm(c);return;}
+        long when=next(c),now=System.currentTimeMillis();
+        if(when>0&&when<=now){
+            if(MODE_CUSTOM.equals(mode(c))&&now-when>=24*3600_000L){
+                clearChain(c);clearRecovery(c);clearDailyResume(c);
+                record(c,"舊排程已逾一天，依當日規則重新安排");
+                scheduleNextCustom(c,now+1_000L);return;
+            }
+            if(handleLateAnchor(c,now))return;
+            armScheduledEvent(c,when);
+            if(!backupJobPending(c))scheduleBackupJobs(c,when);
+            return;
+        }
+        // Existing future alarm is still valid; after a permission grant or
+        // reboot it needs to be re-installed without inventing a new anchor.
+        if(when>0){
+            armScheduledEvent(c,when);
+            if(!backupJobPending(c))scheduleBackupJobs(c,when);
+            return;
+        }
+        reschedule(c);
+    }
+
+    private static synchronized void reconcileAfterQuota(Context c,CodexClient.Quota q){
+        if(ALARM_RUNNING.get())return;
+        long when=next(c),now=System.currentTimeMillis();
+        if(when>0&&when<=now+2_000L){repairBackgroundSchedule(c);return;}
+        if(MODE_AUTO.equals(mode(c)))scheduleAutoFromQuota(c,q);
+        else if(MODE_CUSTOM.equals(mode(c)))scheduleNextCustom(c,now+1_000L);
+    }
+
+    private static boolean handleLateAnchor(Context c,long now){
+        long when=next(c);
+        if(!MODE_CUSTOM.equals(mode(c))||when<=0||now-when<=DELIVERY_GRACE_MS||
+                !EVENT_ANCHOR.equals(prefs(c).getString(KEY_NEXT_KIND,"")))return false;
+        String policy=missedPolicy(c);
+        int count=prefs(c).getInt(KEY_NEXT_AUTO_COUNT,0);
+        if(POLICY_AT_RESET.equals(policy)&&now<when+FIVE_HOURS_MS)return false;
+        // Retain the next nominal continuation, not a full extra chain later
+        // in the day. This covers a screen-off device which missed 06:00.
+        clearChain(c);
+        clearRecovery(c);
+        if(POLICY_NEXT_SLOT.equals(policy)){
+            ScheduleConfig.Slot nextAnchor=ScheduleConfig.nextAnchor(c,when+1_000L);
+            int slot=ScheduleDelivery.nextContinuationIndex(when,count,now,nextAnchor==null?0:nextAnchor.whenMs);
+            if(slot>0){
+                long nextSlot=when+slot*FIVE_HOURS_MS;
+                prefs(c).edit().putLong(KEY_RECOVERY_ANCHOR,when)
+                        .putLong(KEY_RECOVERY_AT,Math.max(now+1_000L,nextSlot))
+                        .putInt(KEY_RECOVERY_COUNT,count-slot).remove(KEY_VERIFY_RESET).apply();
+                record(c,"錨點延遲逾 15 分鐘，依設定安排下一個時段補接續");
+                scheduleNextCustom(c,now+1_000L);
+                return true;
+            }
+        }
+        record(c,"錨點延遲逾 15 分鐘，依設定略過過期時段");
+        scheduleNextCustom(c,now+1_000L);
+        return true;
+    }
+
     static void reschedule(Context c){
         String m=mode(c);
         if(MODE_OFF.equals(m)){cancelAlarm(c);return;}
@@ -920,6 +1022,7 @@ final class Scheduler {
                 // this was actually started, without posting another request.
                 if(live.primaryConfirmed && Math.abs(live.primaryResetMs-verifyReset)<=20_000L){
                     clearRecovery(c);
+                    recordConfirmedWindow(c,live.primaryResetMs);
                     record(c,"新 5h 已由穩定重置時間確認，接續排程恢復");
                     notifyNtfy(c,"Codex 5h 啟動已確認",quotaNotification(quota));
                     startChainFrom(c,quota,autoCount);
@@ -1096,6 +1199,7 @@ final class Scheduler {
                 if(live.primaryConfirmed&&Math.abs(live.primaryResetMs-verifying)<=20_000L){
                     prefs(c).edit().putString(KEY_RESUME_DONE_DAY,date).apply();
                     clearResumePending(c);
+                    recordConfirmedWindow(c,live.primaryResetMs);
                     record(c,"已確認首次 5h 接續，啟動後續排程");
                     startChainFrom(c,before,count);
                     scheduleNextCustom(c,now+1_000L);
@@ -1207,29 +1311,31 @@ final class Scheduler {
         return new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,Uri.parse("package:"+c.getPackageName()));
     }
 
-    private static void scheduleEvent(Context c,long when,String reason,String kind,int autoCount){
-        AlarmManager am=(AlarmManager)c.getSystemService(Context.ALARM_SERVICE);
-        PendingIntent pi=pendingIntent(c);
-        if(Build.VERSION.SDK_INT>=31&&!am.canScheduleExactAlarms()){
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,when,pi);
-        }else{
-            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,when,pi);
-        }
-        prefs(c).edit()
-                .putLong(KEY_NEXT,when)
-                .putString(KEY_NEXT_REASON,reason)
-                .putString(KEY_NEXT_KIND,kind)
-                .putInt(KEY_NEXT_AUTO_COUNT,autoCount)
-                .apply();
+    private static synchronized void scheduleEvent(Context c,long when,String reason,String kind,int autoCount){
+        prefs(c).edit().putLong(KEY_NEXT,when).putString(KEY_NEXT_REASON,reason)
+                .putString(KEY_NEXT_KIND,kind).putInt(KEY_NEXT_AUTO_COUNT,autoCount).apply();
+        armScheduledEvent(c,when);
         scheduleBackupJobs(c,when);
+    }
+
+    private static void armScheduledEvent(Context c,long when){
+        AlarmManager am=(AlarmManager)c.getSystemService(Context.ALARM_SERVICE);
+        if(am==null)return;
+        PendingIntent pi=pendingIntent(c,when);
+        long at=Math.max(System.currentTimeMillis()+1_000L,when);
+        try{
+            if(canExact(c)){am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,at,pi);return;}
+        }catch(SecurityException ignored){/* permission may change while scheduling */}
+        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,at,pi);
     }
 
     static void cancelAlarm(Context c){
         AlarmManager am=(AlarmManager)c.getSystemService(Context.ALARM_SERVICE);
-        am.cancel(pendingIntent(c));
+        if(am!=null)am.cancel(pendingIntent(c,0));
         JobScheduler js=(JobScheduler)c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         if(js!=null){
             js.cancel(BACKUP_JOB_ID);
+            js.cancel(ALARM_JOB_ID);
         }
         prefs(c).edit()
                 .remove(KEY_NEXT)
@@ -1257,7 +1363,25 @@ final class Scheduler {
                 .setPersisted(true)
                 .setExtras(extras)
                 .build();
-        js.schedule(backup);
+        if(js.schedule(backup)!=JobScheduler.RESULT_SUCCESS)record(c,"保底 Job 未能排入 Android 排程");
+    }
+
+    static void enqueueImmediateAlarmJob(Context c,long when){
+        if(!isCurrentDueEvent(c,when))return;
+        JobScheduler js=(JobScheduler)c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
+        if(js==null)return;
+        PersistableBundle extras=new PersistableBundle();
+        extras.putLong("expected_when",when);
+        extras.putString("source","鬧鐘轉交 Job");
+        JobInfo.Builder job=new JobInfo.Builder(ALARM_JOB_ID,new ComponentName(c,BackupJobService.class))
+            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setExtras(extras);
+        if(Build.VERSION.SDK_INT>=31)job.setExpedited(true);
+        if(js.schedule(job.build())!=JobScheduler.RESULT_SUCCESS){
+            JobInfo fallback=new JobInfo.Builder(ALARM_JOB_ID,new ComponentName(c,BackupJobService.class))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setMinimumLatency(0)
+                .setExtras(extras).build();
+            if(js.schedule(fallback)!=JobScheduler.RESULT_SUCCESS)record(c,"立即 Job 未能排入，等待原保底排程");
+        }
     }
 
     static void onBackupJob(Context c,long expectedWhen,String source){
@@ -1265,17 +1389,17 @@ final class Scheduler {
         long now=System.currentTimeMillis();
         long current=next(c);
 
-        if(current<=0 || Math.abs(current-expectedWhen)>2_000L || now<expectedWhen){
+        if(current<=0 || Math.abs(current-expectedWhen)>2_000L || now+2_000L<expectedWhen){
             return; // stale backup for an event that has already been rescheduled.
         }
 
         markBackupReceived(c,source);
         note(c,"保底排程接管 · "+source);
-        onAlarm(c);
+        onAlarm(c,expectedWhen,source);
     }
 
-    private static PendingIntent pendingIntent(Context c){
-        return PendingIntent.getBroadcast(c,REQUEST_CODE,new Intent(c,AlarmReceiver.class),
+    private static PendingIntent pendingIntent(Context c,long when){
+        return PendingIntent.getBroadcast(c,REQUEST_CODE,new Intent(c,AlarmReceiver.class).putExtra("expected_when",when),
                 PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
     }
 
@@ -1354,7 +1478,7 @@ final class Scheduler {
                 long slide=Math.abs(newReset-previousReset);
                 // Idle placeholder: reset moves almost one-for-one with each GET.
                 // Real active window: reset remains essentially fixed.
-                if(elapsed>=15_000L && slide<=Math.max(5_000L,elapsed/4)){
+                if(previousReset>now && elapsed>=120_000L && elapsed<=6*3600_000L && slide<=Math.max(10_000L,elapsed/5)){
                     confirmed=true;
                 }
             }
@@ -1397,6 +1521,9 @@ final class Scheduler {
         }
         e.apply();
         UsageHistory.recordSnapshot(c,snapshot(c));
+        if(confirmBecauseTriggered && confirmed){
+            recordConfirmedWindow(c,newReset);
+        }
     }
 
     static void scheduleQuotaSampling(Context c){
@@ -1412,10 +1539,11 @@ final class Scheduler {
                 .setOverrideDeadline(delay+(armed?1:5)*60_000L)
                 .setPersisted(true)
                 .build();
-        js.schedule(job);
+        if(js.schedule(job)!=JobScheduler.RESULT_SUCCESS)record(c,"採樣 Job 未能排入 Android 排程");
     }
 
     static void runQuotaSample(Context c){
+        prefs(c).edit().putLong(KEY_LAST_SAMPLING_ATTEMPT,System.currentTimeMillis()).apply();
         try{
             CodexClient cli=new CodexClient(c);
             if(!cli.signedIn())return;
@@ -1424,17 +1552,19 @@ final class Scheduler {
             refreshResetCredits(c,cli,false);
             if(maybeConsumeArmedBankedReset(c,q))q=cli.getQuota();
             UsageHistory.refreshGlobalResetStats(c,false);
-            if(MODE_AUTO.equals(mode(c)))scheduleAutoFromQuota(c,q);
-            else if(MODE_CUSTOM.equals(mode(c)))scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
+            reconcileAfterQuota(c,q);
         }catch(Exception e){
-            note(c,"用量採樣失敗: "+safe(e));
-        }finally{
-            scheduleQuotaSampling(c);
+            record(c,"用量採樣失敗: "+safe(e));
         }
+    }
+
+    private static void recordConfirmedWindow(Context c,long reset){
+        if(reset>0)UsageHistory.addEvent(c,"trigger","5h 視窗啟動已確認 · reset="+Instant.ofEpochMilli(reset),"Android quota");
     }
 
     private static void record(Context c,String message){
         note(c,message);
+        UsageHistory.addEvent(c,"scheduler",message,"Android");
     }
 
     private static String quotaHistorySummary(CodexClient.Quota q){

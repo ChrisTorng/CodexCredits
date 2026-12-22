@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {actualFiveHourWindows,observedQuotaWindows,scheduledFiveHourWindows,historyScheduleGuides,eventConfirmedFiveHourWindows,interruptAtNextReset,idealSegment,idealQuotaSegment,windowBoundaries,readableBoundaries,clockLabel,FIVE_HOUR_MS}
+import {actualFiveHourWindows,observedQuotaWindows,scheduledFiveHourWindows,historyScheduleGuides,eventConfirmedFiveHourWindows,interruptAtNextReset,idealSegment,idealQuotaSegment,windowBoundaries,readableBoundaries,clockLabel,FIVE_HOUR_MS,historyObservationLines}
  from "../src/chart-windows.ts";
 
 const iso=(t)=>new Date(t).toISOString();
@@ -130,4 +130,42 @@ test("only a server-verified new window provides event evidence",()=>{
  assert.equal(observed[0].start,at);
  assert.equal(observed[0].end,at+FIVE_HOUR_MS);
  assert.deepEqual(eventConfirmedFiveHourWindows(events,[{start:at,end:at+FIVE_HOUR_MS,estimated:false}],now),[]);
+});
+
+test("06:00 guide and a 06:31 idle sample cannot yield a blue line",()=>{
+ const start=Date.parse("2026-12-23T00:00:00+08:00"),at=start+6*h+31*60000;
+ const idle={at:iso(at),five_hour:0,five_reset:iso(at+FIVE_HOUR_MS),weekly:17};
+ const data=historyObservationLines([idle],[],start,start+24*h,10);
+ assert.deepEqual(data.active,[[at,null]]);
+ assert.deepEqual(data.idle,[[at,100]]);
+ assert.deepEqual(data.weekly,[[at,83]]);
+});
+test("confirmed 100% remains blue, real sampling gaps are never joined",()=>{
+ const start=Date.parse("2026-12-23T00:00:00+08:00"),at=start+6*h;
+ const end=at+FIVE_HOUR_MS;
+ const rows=[
+  {at:iso(at+10*60000),five_hour:0,five_reset:iso(end),weekly:17},
+  {at:iso(at+20*60000),five_hour:0,five_reset:iso(end),weekly:17},
+  {at:iso(at+2*h),five_hour:5,five_reset:iso(end),weekly:18}
+ ];
+ const data=historyObservationLines(rows,[{start:at,end,estimated:false}],start,start+24*h,10);
+ assert.deepEqual(data.active.map(row=>row[1]),[100,100,null,95]);
+ assert.deepEqual(data.idle.map(row=>row[1]),[null,null,null,null]);
+ assert.deepEqual(data.weekly.map(row=>row[1]),[83,83,null,82]);
+});
+test("a reset change retains the new actual observation and separates the previous line",()=>{
+ const start=Date.parse("2026-12-23T00:00:00+08:00"),at=start+6*h;
+ const rows=[
+  {at:iso(at),five_hour:10,five_reset:iso(at+1000),weekly:17},
+  {at:iso(at+10*60000),five_hour:0,five_reset:iso(at+10*60000+FIVE_HOUR_MS),weekly:17}
+ ];
+ const data=historyObservationLines(rows,[],start,start+24*h,10);
+ assert.deepEqual(data.active.map(row=>row[1]),[90,null,null]);
+ assert.deepEqual(data.idle.map(row=>row[1]),[null,null,100]);
+});
+test("event-confirmed Android window uses the server reset, not the delayed verification timestamp",()=>{
+ const start=Date.parse("2026-12-23T06:00:00+08:00"),reset=start+FIVE_HOUR_MS;
+ const events=[{at:iso(start+3*60000),kind:"trigger",detail:"5h 視窗啟動已確認 · reset="+iso(reset)+" (Android quota)"}];
+ const actual=eventConfirmedFiveHourWindows(events,[],start+5*60000);
+ assert.equal(actual[0].start,start);assert.equal(actual[0].end,reset);
 });

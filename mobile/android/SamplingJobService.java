@@ -22,6 +22,7 @@ public class SamplingJobService extends JobService {
             }finally{
                 if(wl.isHeld())wl.release();
                 jobFinished(p,false);
+                Scheduler.scheduleQuotaSampling(getApplicationContext());
             }
         },"codex-quota-sample").start();
         return true;

@@ -51,6 +51,7 @@ final class CodexClient {
         store=new SecureStore(context);
         http=new OkHttpClient.Builder()
                 .dns(buildDns(context))
+                .callTimeout(35, TimeUnit.SECONDS)
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(60, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
@@ -133,7 +134,9 @@ final class CodexClient {
         saveTokens(new JSONObject(postForm(TOKEN_URL,form)));
     }
 
-    synchronized String validAccessToken() throws Exception {
+    private static final Object AUTH_LOCK=new Object();
+    String validAccessToken() throws Exception {
+        synchronized(AUTH_LOCK){
         String a=store.get("access_token"), e=store.get("expires_at_ms");
         long exp=e==null?0:Long.parseLong(e);
         if(a!=null && System.currentTimeMillis()+300000L<exp)return a;
@@ -141,9 +144,10 @@ final class CodexClient {
         a=store.get("access_token");
         if(a==null)throw new IllegalStateException("Not signed in");
         return a;
+        }
     }
 
-    synchronized void refresh() throws Exception {
+    private void refresh() throws Exception {
         String r=store.get("refresh_token");
         if(r==null)throw new IllegalStateException("No refresh token; sign in again");
         FormBody form=new FormBody.Builder()
@@ -245,7 +249,7 @@ final class CodexClient {
                 .post(body)
                 .build();
 
-        try(Response response=http.newCall(request).execute()){
+        try(Response response=http.newBuilder().callTimeout(75,TimeUnit.SECONDS).build().newCall(request).execute()){
             String text=bodyText(response.body());
             int status=response.code();
             if(status<200||status>=300)throw new IllegalStateException("Trigger HTTP "+status+": "+text);
@@ -348,6 +352,7 @@ final class CodexClient {
 
     private static Dns buildDns(Context context){
         OkHttpClient bootstrapClient=new OkHttpClient.Builder()
+                .callTimeout(15,TimeUnit.SECONDS)
                 .connectTimeout(10,TimeUnit.SECONDS)
                 .readTimeout(10,TimeUnit.SECONDS)
                 .build();

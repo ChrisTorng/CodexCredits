@@ -8,7 +8,7 @@ import {GridComponent,TooltipComponent,LegendComponent,TitleComponent,MarkLineCo
 import {CanvasRenderer} from "echarts/renderers";
 
 echarts.use([LineChart,GridComponent,TooltipComponent,LegendComponent,TitleComponent,MarkLineComponent,GraphicComponent,CanvasRenderer]);
-import {actualFiveHourWindows,observedQuotaWindows,eventConfirmedFiveHourWindows,historyScheduleGuides,interruptAtNextReset,idealSegment,idealQuotaSegment,windowBoundaries,readableBoundaries,clockLabel,FIVE_HOUR_MS} from "./chart-windows";
+import {actualFiveHourWindows,observedQuotaWindows,eventConfirmedFiveHourWindows,historyScheduleGuides,interruptAtNextReset,idealSegment,idealQuotaSegment,windowBoundaries,readableBoundaries,clockLabel,FIVE_HOUR_MS,historyObservationLines} from "./chart-windows";
 import {buildHistoryFeed} from "./history-feed";
 import {globalResetSummary} from "./global-reset-ui";
 import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,bankedCountdown,bankedResetEligibility,bankedQuotaLabel,chartTooltipPosition,quotaInteriorTicks,timelineTicks,historyFallbackTicks} from "./credit-ui";
@@ -21,7 +21,7 @@ type Override={enabled:boolean;rules:Rule[];resume_auto_count?:number|null};
 type Settings={mode:Mode;missed_anchor_policy:MissedPolicy;sampling_minutes:number;retention_days:number;rules:Rule[];overrides:Record<string,Override>;ntfy_topic:string;theme:string;native_notify_enabled:boolean};
 type Usage={five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null;primary_confirmed:boolean;plan:string;allowed:boolean;limit_reached:boolean;checked_at:string};
 type Credit={id:string;title:string;description:string;expires_at:string};
-type Snapshot={settings:Settings;usage:Usage|null;credits:{count:number;available:Credit[]}|null;global:{last_reset_at:string|null;age_days:number|null;p24:number|null;p48:number|null;avg_days:number|null;median_days:number|null;median_estimate_at:string|null}|null;armed:boolean;ntfy_status:string;next:{at:number;kind:string;reason:string;auto_count:number}|null;projected_busy_until?:number|null;error:string|null;signed_in:boolean};
+type Snapshot={settings:Settings;usage:Usage|null;credits:{count:number;available:Credit[]}|null;global:{last_reset_at:string|null;age_days:number|null;p24:number|null;p48:number|null;avg_days:number|null;median_days:number|null;median_estimate_at:string|null}|null;armed:boolean;ntfy_status:string;next:{at:number;kind:string;reason:string;auto_count:number}|null;projected_busy_until?:number|null;error:string|null;signed_in:boolean;refresh_in_progress?:boolean};
 type Sample={at:string;five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null};
 type Event={at:string;kind:string;detail:string};
 const $=(id:string)=>document.getElementById(id)!;
@@ -32,7 +32,7 @@ app.innerHTML=[
 '<nav class="tabs" aria-label="功能選單"><button class="tab narrow-tab active" data-tab="status">● 狀態</button><button class="tab narrow-tab" data-tab="history">▥ 歷程</button><button class="tab narrow-tab" data-tab="schedule">◷ 排程</button><button class="tab narrow-tab" data-tab="settings">⚙ 設定</button><button class="tab wide-tab active" data-group="usage">● 狀態與歷程</button><button class="tab wide-tab" data-group="planning">◷ 排程與設定</button></nav>',
 '<div class="content">',
 '<main class="page visible" id="page-status">',
-'<p id="account" class="account">ChatGPT 尚未登入</p>',
+'<p id="account" class="account" role="status" hidden></p>',
 '<section class="card quota"><div class="card-title"><strong>5 小時</strong><strong id="primary-percent">—</strong></div><div class="quota-chart" id="primary-chart"></div></section>',
 '<section class="card quota"><div class="card-title"><strong>週用量</strong><strong id="weekly-percent">—</strong></div><div class="quota-chart" id="weekly-chart"></div></section>',
 '<section class="card compact"><h2>下一次排程</h2><p id="status-next">尚未排程</p></section>',
@@ -79,27 +79,44 @@ app.innerHTML=[
 const androidRuntime=/Android/i.test(navigator.userAgent);
 let checkAlarmPolicy:()=>Promise<void>=async()=>{};
 if(androidRuntime){
-  // Advanced system settings appear only when a schedule is enabled and
-  // the essential exact-alarm permission is missing.
   const policy=document.createElement("section");
   policy.className="card compact";
-  policy.hidden=true;
-  policy.innerHTML='<h2>排程權限需要設定</h2><p>精準鬧鐘尚未允許，排程可能無法準時執行。</p><div class="button-row"><button id="android-exact">開啟設定</button></div>';
+  policy.innerHTML='<h2>Android 背景排程</h2><p id="android-policy-status" role="status">正在確認系統設定…</p>'+
+   '<div class="button-row"><button id="android-exact" hidden>精準鬧鐘</button><button id="android-battery" hidden>電池最佳化</button></div>'+
+   '<div class="button-row"><button id="android-app">應用程式設定</button><button id="android-recheck">重新檢查</button></div>'+
+   '<p class="note">若需準時排程，請允許精準鬧鐘及背景執行。各廠牌選項不同；三星另請確認未列入睡眠／深度睡眠應用程式，其他廠牌也可能有自動啟動或背景限制。強制停止後須重新開啟 App。設定不代表系統一定會準時喚醒。</p>';
   document.querySelector("#page-settings")?.append(policy);
   checkAlarmPolicy=async()=>{
     try{
-      const v=await invoke<{exact_alarm:boolean}>("android_platform_status");
-      policy.hidden=v.exact_alarm || snapshot?.settings.mode==="off";
+      const v=await invoke<{exact_alarm:boolean;exact_alarm_supported:boolean;battery_exempt:boolean;background_restricted:boolean|null;power_save:boolean;last_alarm_received:string;last_backup_received:string;last_sampling_ms:number;next_alarm_ms:number;sampling_job_pending:boolean;backup_job_pending:boolean}>("android_platform_status");
+      const fmt=(ms:number)=>ms>0?fdate(new Date(ms).toISOString()):"尚無紀錄";
+      const lines=[
+       v.exact_alarm_supported?(v.exact_alarm?"精準鬧鐘：允許":"精準鬧鐘：未允許，可能延遲"):"精準鬧鐘：此 Android 版本無需額外權限",
+       v.battery_exempt?"電池最佳化：不受限制":"電池最佳化：可能限制背景更新",
+       v.background_restricted===null?"背景限制：此版本無法檢查":v.background_restricted?"背景限制：已限制，請設為不受限制":"背景限制：系統未標記限制（廠牌限制仍需確認）",
+       v.power_save?"省電模式：開啟，可能延遲":"省電模式：關閉",
+       "預定鬧鐘："+fmt(v.next_alarm_ms),
+       "最後收到鬧鐘："+(v.last_alarm_received||"尚無紀錄"),
+       "最後保底 Job："+(v.last_backup_received||"尚無紀錄"),
+       "最近背景採樣嘗試："+fmt(v.last_sampling_ms),
+       "採樣 Job："+(v.sampling_job_pending?"已排入":"未排入")+" · 保底 Job："+(v.backup_job_pending?"已排入":"未排入")
+      ];
+      $("android-policy-status").textContent=lines.join("\n");
+      $("android-exact").hidden=!v.exact_alarm_supported||v.exact_alarm;
+      $("android-battery").hidden=v.battery_exempt;
     }catch{
-      // A failed optional permission probe is not a permanent warning.
-      policy.hidden=true;
+      $("android-policy-status").textContent="無法讀取 Android 系統狀態，請重新檢查或開啟應用程式設定。";
     }
   };
-  document.getElementById("android-exact")?.addEventListener("click",async()=>{
-    try{await invoke("android_open_system_settings",{kind:"exact"});}
-    catch(e){toast(String(e));}
-  });
+  for(const kind of ["exact","battery","app"]){
+    document.getElementById("android-"+kind)?.addEventListener("click",async()=>{
+      try{await invoke("android_open_system_settings",{kind});}
+      catch(e){toast("無法開啟設定："+String(e));}
+    });
+  }
+  $("android-recheck").onclick=()=>void checkAlarmPolicy();
   document.addEventListener("visibilitychange",()=>{if(!document.hidden)void checkAlarmPolicy();});
+
 }
 
 let snapshot:Snapshot|null=null;
@@ -225,7 +242,8 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
  // must not create 04:47–09:47 boundaries on the status card.
  const valid=resetKnown&&(weekly||confirmed);
  const color=weekly?"#e89134":"#2f80ed";
- const actual=source.map(x=>[Date.parse(x.at),safeRemaining(weekly?x.weekly:x.five_hour)]);
+ const observed=historyObservationLines(source,valid&&!weekly?[{start,end:until,estimated:false}]:[],start,until+60001,snapshot?.settings.sampling_minutes??10);
+ const actual=weekly?observed.weekly:observed.active;
  // Unconfirmed historical samples never justify an invented ideal 5h slope.
  const ideal=valid&&(weekly||confirmed)?[[start,100],[until,0]]:[];
  const now=Date.now();
@@ -259,7 +277,7 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
     valueFormatter:(v:unknown)=>typeof v==="number"?Math.round(v)+"% 剩餘":String(v)},
   series:[
    {name:"理想剩餘",type:"line",data:ideal,showSymbol:false,silent:true,lineStyle:{color,type:"dashed",width:1.5,opacity:.8},areaStyle:{color,opacity:.08}},
-   {name:"實際剩餘",type:"line",data:valid?actual:[],showSymbol:false,lineStyle:{width:2.4,color},itemStyle:{color},areaStyle:{color,opacity:.18},
+   {name:"實際剩餘",type:"line",data:valid?actual:[],showSymbol:true,symbolSize:3,connectNulls:false,lineStyle:{width:2.4,color},itemStyle:{color},areaStyle:{color,opacity:.18},
     markLine:valid?{symbol:["none","none"],silent:true,label:{show:false},
       lineStyle:{color:p.grid,width:1,type:"solid"},
       data:[{xAxis:start},{xAxis:until},...ticks.map(t=>({xAxis:t})),...creditMarker,...(inWindow?[{xAxis:now,lineStyle:{color:p.text,type:"dashed",width:1}}]:[])]}:undefined}
@@ -278,17 +296,12 @@ function paintHistory(id:string,offset:number){
  const day=new Date();day.setHours(0,0,0,0);day.setDate(day.getDate()+offset);
  const following=new Date(day);following.setDate(following.getDate()+1);
  const start=day.getTime(),end=following.getTime(),now=Date.now();
- const todaySamples=samples.filter(s=>{const t=Date.parse(s.at);return t>=start&&t<end;});
- const actual=(key:"five_hour"|"weekly")=>todaySamples.map((s,i)=>{
-  const current=key==="five_hour"?s.five_reset:s.weekly_reset;
-  const before=i>0?(key==="five_hour"?todaySamples[i-1].five_reset:todaySamples[i-1].weekly_reset):current;
-  return [Date.parse(s.at),current&&before&&Math.abs(Date.parse(current)-Date.parse(before))>300000?null:safeRemaining(s[key])];
- });
  const u=snapshot?.usage;
  const history=actualFiveHourWindows(samples,u?.five_reset,!!u?.primary_confirmed,now);
  const triggered=eventConfirmedFiveHourWindows(events,history,now);
  // Configured schedule guides are not treated as evidence of execution.
  const windows=interruptAtNextReset([...history,...triggered]).filter(w=>w.start<=now&&w.end>start&&w.start<end);
+ const lines=historyObservationLines(samples,windows,start,end,snapshot?.settings.sampling_minutes??10);
  const weeklyWindows=observedQuotaWindows(samples,"weekly",u?.weekly_reset,false,now).filter(w=>w.end>start&&w.start<end);
  const boundaries=windowBoundaries(windows,start,end);
  const guides=historyScheduleGuides(allRules(today(offset)),start,end);
@@ -306,7 +319,7 @@ function paintHistory(id:string,offset:number){
  const markData=[...new Set([...guides,...boundaries])].sort((a,b)=>a-b).map(t=>({
   xAxis:t,lineStyle:{type:"solid",color:p.grid,width:1.3}
  }));
- const palette=[["5 小時","#2f80ed"],["週用量","#e89134"]] as const;
+ const palette=[["5 小時","#2f80ed"],["週用量","#e89134"],["未確認","#8d929c"]] as const;
  const weeklyIdeal=()=>weeklyWindows.map(w=>({
   name:"週用量理想",type:"line",showSymbol:false,silent:true,
   data:idealQuotaSegment(w,start,Math.min(end,now),7*24*3600000),
@@ -335,10 +348,12 @@ function paintHistory(id:string,offset:number){
     tooltip:{show:false}
    })),
    ...weeklyIdeal(),
-   {name:"5 小時",type:"line",data:actual("five_hour"),showSymbol:false,
+   {name:"5 小時",type:"line",data:lines.active,showSymbol:true,symbolSize:3,connectNulls:false,
     lineStyle:{color:palette[0][1],width:2},itemStyle:{color:palette[0][1]},
     markLine:markData.length?{symbol:["none","none"],silent:true,label:{show:false},data:markData}:undefined},
-   {name:"週用量",type:"line",data:actual("weekly"),showSymbol:false,
+   {name:"未確認",type:"line",data:lines.idle,showSymbol:true,symbolSize:3,connectNulls:false,
+    lineStyle:{color:palette[2][1],width:1.6},itemStyle:{color:palette[2][1]}},
+   {name:"週用量",type:"line",data:lines.weekly,showSymbol:true,symbolSize:3,connectNulls:false,
     lineStyle:{color:palette[1][1],width:2},itemStyle:{color:palette[1][1]},
     markLine:globalMark?{symbol:["none","none"],silent:true,label:{show:false},data:[globalMark]}:undefined}
   ]
@@ -348,24 +363,26 @@ function draw(){
  if(!snapshot)return;
  if($("page-status").classList.contains("visible")){
   const u=snapshot.usage;
-  paintQuota("primary-chart",u?.five_hour,u?.five_reset,false,!!u?.primary_confirmed);
+  paintQuota("primary-chart",u?.five_hour,u?.five_reset,false,!!u?.primary_confirmed&&!!u.five_reset&&Date.parse(u.five_reset)>Date.now());
   paintQuota("weekly-chart",u?.weekly,u?.weekly_reset,true,true);
  }
  if($("page-history").classList.contains("visible")){
   paintHistory("yesterday-chart",-1);paintHistory("today-chart",0);
  }
 }
+let requestedLoginPage=false;
 function render(){
  if(!snapshot)return;
  const s=snapshot,u=s.usage,mode=s.settings.mode;
  const authInvalid=!!s.error&&/401|重新登入|登入逾期|憑證已失效/i.test(s.error);
- const observedAt=u?.checked_at?Date.parse(u.checked_at):0;
- const cachedReading=Number.isFinite(observedAt)&&observedAt>0&&Date.now()-observedAt>90_000;
- $("account").textContent=s.signed_in
-  ?(authInvalid?"ChatGPT 憑證已失效 · 請重新登入":"ChatGPT 已登入 · "+(u?.plan??"—")+
-    (u?.checked_at?(cachedReading?" · 上次採樣 ":" · 更新 ")+fdate(u.checked_at):"")+
-    (cachedReading?" · 更新中":""))
-  :"ChatGPT 尚未登入";
+ if(!s.signed_in||authInvalid){if(!requestedLoginPage){requestedLoginPage=true;showPage("settings");}}else{requestedLoginPage=false;}
+ const updating=refreshing||!!s.refresh_in_progress;
+ const account=$("account");
+ account.hidden=s.signed_in&&!authInvalid&&!updating&&!s.error;
+ account.textContent=!s.signed_in?"請前往設定登入":authInvalid?"登入已失效，請重新登入":
+  updating?"更新中…":s.error?"更新失敗，保留上次採樣":"";
+ ($("top-refresh") as HTMLButtonElement).disabled=updating||!s.signed_in;
+ ($("check") as HTMLButtonElement).disabled=updating||!s.signed_in;
  $("primary-percent").textContent=percent(u?.five_hour);
  $("weekly-percent").textContent=percent(u?.weekly);
  $("status-next").textContent=mode==="off"?"已關閉 · 尚未排程":
@@ -374,7 +391,7 @@ function render(){
  const checkedAt=u?.checked_at?Date.parse(u.checked_at):0;
  const stale=!Number.isFinite(checkedAt)||checkedAt<=0||Date.now()-checkedAt>15*60000;
  $("trigger-preview").textContent=!s.signed_in?"請先登入":
-   stale?(u?.checked_at?"顯示上次用量 · 自動更新中":"正在取得最新用量…"):
+   stale?(updating?"更新用量中…":u?.checked_at?"上次採樣 "+fdate(u.checked_at)+" · 請更新用量":"尚無最新用量 · 請更新用量"):
    confirmed?"5h 視窗已確認啟動 · 下次可開始："+fdate(u?.five_reset):
    "5h 尚未確認啟動 · 可立即開始（目前重置時間可能只是預估）";
  ($("trigger") as HTMLButtonElement).disabled=!s.signed_in||stale||confirmed||!u?.allowed||u?.weekly===100;
@@ -415,7 +432,7 @@ function render(){
      ...over.rules.filter(r=>r.enabled).map(r=>ruleLabel(r,false))]
       .filter(Boolean).join("\n")||"覆寫：當天不觸發":"使用每週預設";
  }
- $("settings-account").textContent=s.signed_in?(authInvalid?"登入已失效，請重新登入":"已登入"):"尚未登入";
+ $("settings-account").textContent=s.signed_in?(authInvalid?"登入已失效，請重新登入":"已登入 · "+(u?.plan??"—")+(u?.checked_at?"\n上次採樣 "+fdate(u.checked_at):"")):"尚未登入";
  ($("sample") as HTMLSelectElement).value=String(s.settings.sampling_minutes);
  ($("theme") as HTMLSelectElement).value=s.settings.theme;
  ($("native-toggle") as HTMLInputElement).checked=s.settings.native_notify_enabled;
@@ -486,24 +503,25 @@ async function loadLocalState(){
  render();
 }
 async function refresh(){
- if(refreshing)return;
+ if(refreshing||snapshot?.refresh_in_progress||!snapshot?.signed_in)return false;
  refreshing=true;
- closeToast();
- try{await call("refresh");await loadLocalState();}
- catch(e){toast("更新失敗："+String(e));await load();}
- finally{refreshing=false;}
+ closeToast();render();
+ try{await call("refresh");await loadLocalState();return true;}
+ catch(e){toast("更新失敗："+String(e));await load();return false;}
+ finally{refreshing=false;render();}
 }
 async function refreshIfStale(){
- if(document.hidden||loginInProgress||refreshing)return;
+ if(document.hidden||loginInProgress||refreshing||!snapshot?.signed_in||snapshot.refresh_in_progress)return;
  const checked=snapshot?.usage?.checked_at?Date.parse(snapshot.usage.checked_at):0;
  const now=Date.now();
- if(Number.isFinite(checked)&&checked>0&&now-checked<90_000)return;
- if(now-lastForegroundRefresh<30_000)return;
+ if(Number.isFinite(checked)&&checked>0&&now-checked<Math.max(90_000,snapshot.settings.sampling_minutes*60_000))return;
+ if(now-lastForegroundRefresh<Math.max(90_000,(snapshot?.settings.sampling_minutes??10)*60_000))return;
  lastForegroundRefresh=now;
  await refresh();
 }
-document.addEventListener("visibilitychange",()=>{if(!document.hidden)void refreshIfStale();});
-window.addEventListener("focus",()=>{void refreshIfStale();});
+const foregroundUpdate=()=>{if(!document.hidden)void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});};
+document.addEventListener("visibilitychange",foregroundUpdate);
+window.addEventListener("focus",foregroundUpdate);
 $("top-refresh").onclick=refresh;$("check").onclick=refresh;
 $("trigger").onclick=async()=>{
  if(!confirm("將發送最小 Codex 請求，嘗試開始新的 5h 視窗；若已有有效視窗，不會重新開始，且可能消耗用量。確定送出？"))return;
@@ -598,7 +616,7 @@ $("native-permission").onclick=async()=>{
 $("sample").onchange=()=>{void settingsPatch({sampling_minutes:Number(($("sample") as HTMLSelectElement).value)});};
 $("login").onclick=async()=>{
  const b=$("login") as HTMLButtonElement;b.disabled=true;loginInProgress=true;toast("請在瀏覽器完成登入（5 分鐘內）");
- try{await call("login_with_chatgpt");await refresh();toast("登入成功");}
+ try{snapshot=await call<Snapshot>("login_with_chatgpt");render();if(await refresh()){showPage("status");toast("登入成功");}}
  catch(e){toast("登入失敗："+String(e));}
  finally{b.disabled=false;loginInProgress=false;}
 };
@@ -860,5 +878,5 @@ void initialize();
 // Refresh the local expiry countdown even when quota polling is idle.
 setInterval(()=>{
  if(snapshot)render();
- if(snapshot?.armed&&!document.hidden)void refreshIfStale();
+ if(!document.hidden){void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});}
 },60_000);

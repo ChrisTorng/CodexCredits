@@ -10,8 +10,8 @@ public class BootReceiver extends BroadcastReceiver {
         new Thread(()->{
             try{
                 Context app=c.getApplicationContext();
-                if(new CodexClient(app).signedIn())Scheduler.scheduleQuotaSampling(app);
-                if(Scheduler.enabled(app))Scheduler.reschedule(app);
+                if(new CodexClient(app).signedIn())Scheduler.ensureQuotaSampling(app);
+                if(Scheduler.enabled(app))Scheduler.repairBackgroundSchedule(app);
             }finally{p.finish();}
         },"codex-reschedule").start();
     }

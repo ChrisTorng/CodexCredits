@@ -43,6 +43,11 @@ jobs:
           python3 scripts/prepare_app_icons.py
       - run: npm install
       - run: npm run test:charts
+      - name: Test Android alarm delivery and missed slots
+        run: |
+          mkdir -p "$RUNNER_TEMP/schedule-test"
+          javac -d "$RUNNER_TEMP/schedule-test" mobile/android/ScheduleDelivery.java mobile/android/tests/ScheduleDeliveryTest.java
+          java -cp "$RUNNER_TEMP/schedule-test" com.christorng.androidcodextools.ScheduleDeliveryTest
       - name: Check shared branding and package IDs
         run: python3 mobile/android/check_branding.py
       - name: Initialize Android host
