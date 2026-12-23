@@ -1,4 +1,4 @@
-version=2.0.31
+version=2.0.32
 source_repo=ChrisTorng/CodexCredits
-source_run=49055681963
-sha256:be65fb49993b9be53829b0143cea84f314691e531b7e3e0b674a569359ee0abc
+source_run=51217799982
+sha256:ce215ab9f740667f17b165a91f591cc3af834e0513f42cffb31969c536e28c8f
