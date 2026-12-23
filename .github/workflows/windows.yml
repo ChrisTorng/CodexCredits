@@ -1,5 +1,9 @@
 name: Windows Build
 on:
+  push:
+    branches: [main, android-parity]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -56,7 +60,9 @@ jobs:
           Get-ChildItem release/ | Select-Object Name,Length
       # GitHub Actions artifact already downloads as a ZIP; avoid nesting a second ZIP.
       - uses: actions/upload-artifact@v4
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[publish-release]')) }}
         with:
+          retention-days: 1
           name: CodexCredits-Windows-v${{ steps.stage.outputs.version }}-x64
           path: release/
           if-no-files-found: error
