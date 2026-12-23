@@ -1,9 +1,5 @@
 name: Windows Build
 on:
-  push:
-    branches: [main, android-parity]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

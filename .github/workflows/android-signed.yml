@@ -105,6 +105,6 @@ jobs:
           test -s "signed/CodexCredits-Android-v${VERSION}-arm64.apk"
           cp signed/SHA256SUMS.txt "signed/CodexCredits-Android-v${VERSION}-SHA256SUMS.txt"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "Codex Credits $TAG" --notes 'Windows installer/portable ZIP and cryptographically verified, upgrade-compatible signed Android APK. Verify hashes before installing.' || gh release view "$TAG" >/dev/null
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "Codex Credits $TAG" --notes 'Cryptographically verified, upgrade-compatible signed Android APK. Windows build intentionally deferred. Verify hashes before installing.' || gh release view "$TAG" >/dev/null
           fi
           gh release upload "$TAG" "signed/CodexCredits-Android-v${VERSION}-arm64.apk" "signed/CodexCredits-Android-v${VERSION}-SHA256SUMS.txt" --clobber
