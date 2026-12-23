@@ -14,6 +14,20 @@ public final class ScheduleDeliveryTest {
         require(ScheduleDelivery.nextContinuationIndex(a,3,a+6*h,a+24*h)==2,"missed 11:00 chooses 16:00");
         require(ScheduleDelivery.nextContinuationIndex(a,3,a+16*h,a+24*h)==-1,"all past no extra trigger");
         require(ScheduleDelivery.nextContinuationIndex(a,3,a+31*60000,a+8*h)==-1,"don't block independent next anchor");
-        System.out.println("8 scheduler delivery checks passed");
+        // 16:00 request, foreground sample 16:01, verification at 16:03.
+        long expected=a+5*h,grace=15000L;
+        require(!ScheduleDelivery.stableObservation(a,expected,a+60_000L,expected),"early fixed observation not enough");
+        require(ScheduleDelivery.stableObservation(a,expected,a+180_000L,expected+15_000L),"fixed reset confirmed despite intervening polls");
+        require(!ScheduleDelivery.stableObservation(a,expected,a+180_000L,expected+180_000L),"sliding placeholder unconfirmed");
+        require(!ScheduleDelivery.sameCandidate(expected,expected+60_000L),"idle candidate must restart");
+        require(ScheduleDelivery.pendingConfirmed(expected,expected+70_000L,true,a+180_000L),"delayed confirmed reset within expected window");
+        require(!ScheduleDelivery.pendingConfirmed(expected,expected,false,a+180_000L),"HTTP completion alone is not confirmation");
+        require(!ScheduleDelivery.pendingConfirmed(expected,expected+h,true,a+180_000L),"unrelated window cannot consume continuation");
+        require(ScheduleDelivery.nextVerify(expected,a+14*60_000L)==a+15*60_000L,"verification stops at deadline");
+        long retry=a+15*60_000L;
+        require(ScheduleDelivery.nextChain(a+4*60_000L,a,0,0,retry,grace)==retry,"foreground refresh must not bypass retry");
+        require(ScheduleDelivery.nextChain(a+4*60_000L,a,expected,a+6*60_000L,retry,grace)==a+6*60_000L,"GET-only verify before next trigger");
+        require(ScheduleDelivery.nextChain(a+6*60_000L,a,expected,0,0,grace)==expected+grace,"confirmed window controls next alarm");
+        System.out.println("19 scheduler delivery and delayed-confirmation checks passed");
     }
 }

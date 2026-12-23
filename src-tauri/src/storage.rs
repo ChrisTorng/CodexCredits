@@ -87,7 +87,7 @@ pub fn cleanup(db:&Connection,days:i64)->Result<(),String>{
  db.execute("DELETE FROM events WHERE at < ?1",params![cutoff]).map_err(|e|e.to_string())?;Ok(())
 }
 pub fn history(db:&Connection)->Result<Vec<serde_json::Value>,String>{
- let mut stmt=db.prepare("SELECT at,five_hour,weekly,five_reset,weekly_reset FROM samples ORDER BY julianday(at) DESC,id DESC LIMIT 1440").map_err(|e|e.to_string())?;
+ let mut stmt=db.prepare("SELECT at,five_hour,weekly,five_reset,weekly_reset FROM samples ORDER BY julianday(at) DESC,id DESC").map_err(|e|e.to_string())?;
  let rows=stmt.query_map([],|r|Ok(serde_json::json!({
   "at":r.get::<_,String>(0)?,"five_hour":r.get::<_,Option<f64>>(1)?,"weekly":r.get::<_,Option<f64>>(2)?,
   "five_reset":r.get::<_,Option<String>>(3)?,"weekly_reset":r.get::<_,Option<String>>(4)?
@@ -116,7 +116,7 @@ pub fn reconcile_global_resets(db:&Connection,verified:&[i64])->Result<usize,Str
  Ok(ids.len())
 }
 pub fn events(db:&Connection)->Result<Vec<serde_json::Value>,String>{
- let mut stmt=db.prepare("SELECT at,kind,detail FROM events ORDER BY id DESC LIMIT 60").map_err(|e|e.to_string())?;
+ let mut stmt=db.prepare("SELECT at,kind,detail FROM events ORDER BY id DESC").map_err(|e|e.to_string())?;
  let rows=stmt.query_map([],|r|Ok(serde_json::json!({"at":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"detail":r.get::<_,String>(2)?})))
   .map_err(|e|e.to_string())?;
  let mut out=Vec::new();for row in rows{out.push(row.map_err(|e|e.to_string())?);}Ok(out)
@@ -184,6 +184,16 @@ pub fn events(db:&Connection)->Result<Vec<serde_json::Value>,String>{
    assert_eq!(logs[0]["kind"],"restart");
   }
   let _=std::fs::remove_file(path);
+ }
+ #[test]fn retained_old_samples_and_events_are_not_hidden_by_display_limits(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
+  for i in 0..1601{
+   db.execute("INSERT INTO samples(at,five_hour) VALUES(?1,?2)",params!["2026-12-15T00:00:00Z",i as f64]).unwrap();
+  }
+  for i in 0..75{db.execute("INSERT INTO events(at,kind,detail) VALUES(?1,'trigger',?2)",params!["2026-12-15T00:00:00Z",i.to_string()]).unwrap();}
+  assert_eq!(history(&db).unwrap().len(),1601);
+  assert_eq!(events(&db).unwrap().len(),75);
  }
  #[test]fn history_is_chronological_not_insertion_order(){
   let db=Connection::open_in_memory().unwrap();

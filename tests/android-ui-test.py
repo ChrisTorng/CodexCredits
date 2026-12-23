@@ -19,6 +19,10 @@ mock = r"""
  const now=Date.now(),isot=n=>new Date(n).toISOString();
  const history=[{at:isot(now-1200000),five_hour:1,weekly:18,five_reset:isot(now+3600000),weekly_reset:isot(now+86400000)},
  {at:isot(now-600000),five_hour:2,weekly:18,five_reset:isot(now+3600000),weekly_reset:isot(now+86400000)}];
+ for(let d=1;d<=9;d++){
+   const noon=new Date();noon.setDate(noon.getDate()-d);noon.setHours(12,0,0,0);
+   for(let i=0;i<4;i++)history.push({at:isot(+noon+i*600000),five_hour:i,weekly:18,five_reset:isot(+noon+5*3600000),weekly_reset:isot(+noon+86400000)});
+ }
  const snapshot=()=>({settings,usage,credits:signed?{count:1,available:[{id:'test',title:'Test',description:'Mock only',expires_at:isot(now+86400000)}]}:null,
  global:null,armed:false,ntfy_status:'',next:null,error:null,signed_in:signed});
  window.mockCalls=[];
@@ -75,6 +79,39 @@ try:
         expect(page.locator("#reset-dialog")).not_to_be_visible()
         expect(page.locator("#page-status")).to_be_visible()
         assert not page.evaluate("mockCalls.includes('banked_reset') || mockCalls.includes('toggle_banked_armed')")
+        # User goes upward from today/yesterday to older days; do not allocate
+        # a canvas for every retained date. Verify real mobile touch scrolling.
+        page.locator('[data-tab="history"]').click()
+        expect(page.locator("#history-scroll")).to_be_visible()
+        expect(page.locator(".history-chart")).to_have_count(10)
+        page.wait_for_function("""() => {
+          const h=document.getElementById('history-scroll');
+          return h.scrollHeight-h.clientHeight-h.scrollTop<5 && document.querySelector('.history-chart:last-child canvas');
+        }""")
+        assert 2<=page.locator(".history-chart canvas").count()<=5
+        assert page.locator(".history-chart").first.locator("canvas").count()==0
+        pos=page.locator("#history-scroll").bounding_box()
+        old=page.locator("#history-scroll").evaluate("e=>e.scrollTop")
+        session=page.context.new_cdp_session(page)
+        x=int(pos["x"]+pos["width"]*.5)
+        y=int(pos["y"]+pos["height"]*.25)
+        session.send("Input.dispatchTouchEvent",{"type":"touchStart","touchPoints":[{"x":x,"y":y}]})
+        for i in range(1,9):
+            session.send("Input.dispatchTouchEvent",{"type":"touchMove","touchPoints":[{"x":x,"y":y+i*10}]})
+            page.wait_for_timeout(20)
+        session.send("Input.dispatchTouchEvent",{"type":"touchEnd","touchPoints":[]})
+        page.wait_for_function("(old)=>document.getElementById('history-scroll').scrollTop<old-15",arg=old)
+        page.locator("#history-scroll").evaluate("e=>e.scrollTop=0")
+        expect(page.locator(".history-chart").first.locator("canvas").first).to_be_visible()
+        page.wait_for_function("()=>!document.querySelector('.history-chart:last-child canvas')")
+        assert page.locator(".history-chart canvas").count()<=5
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        page.wait_for_timeout(200)
+        assert page.locator("#history-scroll").evaluate("e=>e.scrollTop")<5
+        page.locator("#history-scroll").evaluate("e=>e.scrollTop=e.scrollHeight")
+        expect(page.locator(".history-chart").last.locator("canvas").first).to_be_visible()
+        assert page.locator(".history-chart canvas").count()<=5
+
         page.locator('[data-tab="schedule"]').click()
         page.locator("#weekly-edit").click()
         expect(page.locator("#rule-dialog")).to_be_visible()

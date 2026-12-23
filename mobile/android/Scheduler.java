@@ -56,6 +56,8 @@ final class Scheduler {
     private static final String KEY_SECONDARY_RESET="quota_secondary_reset";
     private static final String KEY_LAST_CHECK="quota_last_check";
     private static final String KEY_PRIMARY_CONFIRMED="quota_primary_confirmed";
+    private static final String KEY_PRIMARY_CANDIDATE="quota_primary_candidate_reset_ms";
+    private static final String KEY_PRIMARY_CANDIDATE_AT="quota_primary_candidate_first_ms";
     private static final String KEY_LAST_ALARM_RECEIVED="last_alarm_received";
     private static final String KEY_LAST_BACKUP_RECEIVED="last_backup_received";
     private static final String KEY_LAST_SAMPLING_ATTEMPT="last_sampling_attempt_ms";
@@ -80,6 +82,10 @@ final class Scheduler {
     private static final String KEY_CHAIN_RESET="chain_reset_ms";
     private static final String KEY_CHAIN_VERIFY_RESET="chain_verify_reset_ms";
     private static final String KEY_CHAIN_VERIFY_AT="chain_verify_at_ms";
+    private static final String KEY_CHAIN_RETRY_AT="chain_retry_at_ms";
+    private static final String KEY_AUTO_VERIFY="auto_verify_reset_ms";
+    private static final String KEY_AUTO_VERIFY_AT="auto_verify_at_ms";
+    private static final String KEY_AUTO_RETRY_AT="auto_retry_at_ms";
     // Persist the recovery alarm across process death, reboots and quota refreshes.
     private static final String KEY_MISSED_POLICY="missed_anchor_policy";
     private static final String KEY_RECOVERY_AT="missed_anchor_recovery_at_ms";
@@ -157,11 +163,12 @@ final class Scheduler {
         return p.getBoolean("scheduler_enabled",false)?MODE_AUTO:MODE_OFF;
     }
 
-    static void resetPlannedSchedule(Context c){clearChain(c);clearRecovery(c);clearDailyResume(c);cancelAlarm(c);}
+    static void resetPlannedSchedule(Context c){clearChain(c);clearRecovery(c);clearDailyResume(c);clearAutoVerification(c);cancelAlarm(c);}
 
     static void setMode(Context c,String mode){
         prefs(c).edit().putString(KEY_MODE,mode).remove("scheduler_enabled").apply();
-        if(MODE_OFF.equals(mode)){clearRecovery(c);clearDailyResume(c);cancelAlarm(c);}
+        if(!MODE_AUTO.equals(mode))clearAutoVerification(c);
+        if(MODE_OFF.equals(mode)){clearChain(c);clearRecovery(c);clearDailyResume(c);cancelAlarm(c);}
         else reschedule(c);
     }
 
@@ -582,6 +589,15 @@ final class Scheduler {
         }
     }
 
+    private static void clearAutoVerification(Context c){
+        prefs(c).edit().remove(KEY_AUTO_VERIFY).remove(KEY_AUTO_VERIFY_AT).remove(KEY_AUTO_RETRY_AT).apply();
+    }
+
+    private static void verifyAutoLater(Context c,long expected,long at){
+        prefs(c).edit().putLong(KEY_AUTO_VERIFY,expected).putLong(KEY_AUTO_VERIFY_AT,at).remove(KEY_AUTO_RETRY_AT).apply();
+        scheduleEvent(c,at,"確認 5h 視窗（只查詢用量）",EVENT_AUTO,0);
+    }
+
     private static void runAutoCycle(Context c){
         try{
             CodexClient cli=new CodexClient(c);
@@ -589,6 +605,26 @@ final class Scheduler {
             storeQuota(c,q,false);
 
             Snapshot observed=snapshot(c);
+            long now=System.currentTimeMillis(),pending=prefs(c).getLong(KEY_AUTO_VERIFY,0);
+            if(pending>0){
+                if(pendingConfirmed(pending,observed,now)){
+                    clearAutoVerification(c);recordConfirmedWindow(c,observed.primaryResetMs);
+                    record(c,"新 5h 視窗已確認");notifyNtfy(c,"Codex 5 小時用量已啟動",quotaNotification(q));
+                    scheduleAutoFromQuota(c,q);return;
+                }
+                if(observed.primaryConfirmed&&observed.primaryResetMs>now){
+                    clearAutoVerification(c);scheduleAutoFromQuota(c,q);return;
+                }
+                if(now<ScheduleDelivery.verifyDeadline(pending)){
+                    long at=prefs(c).getLong(KEY_AUTO_VERIFY_AT,0);
+                    verifyAutoLater(c,pending,at>now?at:ScheduleDelivery.nextVerify(pending,now));return;
+                }
+                clearAutoVerification(c);
+                record(c,"自動接續確認逾時，重新判斷用量");
+            }
+            long retry=prefs(c).getLong(KEY_AUTO_RETRY_AT,0);
+            if(retry>now&&!observed.primaryConfirmed){scheduleEvent(c,retry,"等候自動重試",EVENT_AUTO,0);return;}
+            prefs(c).edit().remove(KEY_AUTO_RETRY_AT).apply();
             if(observed.primaryConfirmed && observed.primaryResetMs>System.currentTimeMillis()){
                 record(c,"5 小時視窗已確認有效，等待重置");
                 scheduleAutoFromQuota(c,q);
@@ -601,11 +637,15 @@ final class Scheduler {
                 return;
             }
 
-            long requestedAt=System.currentTimeMillis();
+            long requestedAt=System.currentTimeMillis(),expected=requestedAt+FIVE_HOURS_MS;
+            if(!prefs(c).edit().putLong(KEY_AUTO_VERIFY,expected)
+                    .putLong(KEY_AUTO_VERIFY_AT,requestedAt+ScheduleDelivery.VERIFY_DELAY_MS).commit())
+                throw new IllegalStateException("無法保存自動請求狀態");
             cli.triggerMinimal();
             Thread.sleep(2_000L);
             CodexClient.Quota after=cli.getQuota();
             if(newWindowConfirmed(q,after,requestedAt)){
+                clearAutoVerification(c);
                 storeQuota(c,after,true);
                 record(c,"已確認自動建立新的 5 小時視窗");
                 notifyNtfy(c,"Codex 5 小時用量已啟動",quotaNotification(after));
@@ -613,18 +653,31 @@ final class Scheduler {
             }else{
                 storeQuota(c,after,false);
                 record(c,"自動接續請求完成，但新視窗尚待官方確認");
-                scheduleEvent(c,System.currentTimeMillis()+150_000L,
-                        "稍後確認 5 小時視窗",EVENT_AUTO,0);
+                verifyAutoLater(c,expected,ScheduleDelivery.nextVerify(expected,System.currentTimeMillis()));
             }
         }catch(Exception e){
             record(c,"自動排程失敗: "+safe(e));
             notifyNtfy(c,"Codex 排程錯誤",safe(e));
-            scheduleEvent(c,System.currentTimeMillis()+15*60_000L,"15 分鐘後重試",EVENT_AUTO,0);
+            long pending=prefs(c).getLong(KEY_AUTO_VERIFY,0);
+            if(pending>0&&System.currentTimeMillis()<ScheduleDelivery.verifyDeadline(pending))
+                verifyAutoLater(c,pending,ScheduleDelivery.nextVerify(pending,System.currentTimeMillis()));
+            else{
+                clearAutoVerification(c);
+                long at=System.currentTimeMillis()+15*60_000L;
+                prefs(c).edit().putLong(KEY_AUTO_RETRY_AT,at).apply();
+                scheduleEvent(c,at,"15 分鐘後重試",EVENT_AUTO,0);
+            }
         }
     }
 
     private static void runAnchor(Context c,boolean retry){
         int autoCount=prefs(c).getInt(KEY_NEXT_AUTO_COUNT,0);
+        // A process restart can redeliver the original anchor while a request
+        // is already pending. Route it to the persisted GET-only recovery.
+        if(prefs(c).getLong(KEY_VERIFY_RESET,0)>0){
+            scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
+            return;
+        }
         try{
             CodexClient cli=new CodexClient(c);
             CodexClient.Quota q=cli.getQuota();
@@ -658,28 +711,23 @@ final class Scheduler {
                 return;
             }
 
-            long requestedAt=System.currentTimeMillis();
+            long requestedAt=System.currentTimeMillis(),expected=requestedAt+FIVE_HOURS_MS;
+            long anchor=prefs(c).getLong(KEY_NEXT,requestedAt);
+            if(!prefs(c).edit().putLong(KEY_RECOVERY_ANCHOR,anchor)
+                    .putLong(KEY_RECOVERY_AT,requestedAt+ScheduleDelivery.VERIFY_DELAY_MS)
+                    .putInt(KEY_RECOVERY_COUNT,autoCount).putLong(KEY_VERIFY_RESET,expected).commit())
+                throw new IllegalStateException("無法保存錨點請求狀態");
             cli.triggerMinimal();
             Thread.sleep(2_000L);
             CodexClient.Quota after=cli.getQuota();
             if(!newWindowConfirmed(q,after,requestedAt)){
                 storeQuota(c,after,false);
-                record(c,"錨點請求完成，但官方未確認新 5h 視窗");
-                long anchor=prefs(c).getLong(KEY_NEXT,requestedAt);
-                long actualReset=after.primary==null?0:after.primary.resetAt*1000L;
-                if(actualReset>0 && Math.abs(actualReset-requestedAt-FIVE_HOURS_MS)<=180_000L){
-                    prefs(c).edit().putLong(KEY_RECOVERY_ANCHOR,anchor)
-                            .putLong(KEY_RECOVERY_AT,System.currentTimeMillis()+150_000L)
-                            .putInt(KEY_RECOVERY_COUNT,autoCount)
-                            .putLong(KEY_VERIFY_RESET,actualReset).apply();
-                    record(c,"錨點請求已完成，稍後驗證 5h 是否啟動");
-                }else if(actualReset>System.currentTimeMillis()
-                    && actualReset-FIVE_HOURS_MS<anchor-2_000L){
-                    planRecovery(c,anchor,autoCount,actualReset);
-                }
+                record(c,"錨點請求已完成，稍後只查詢用量確認新 5h 視窗");
+                prefs(c).edit().putLong(KEY_RECOVERY_AT,ScheduleDelivery.nextVerify(expected,System.currentTimeMillis())).apply();
                 scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
                 return;
             }
+            clearRecovery(c);
             storeQuota(c,after,true);
             record(c,retry?"重置後延遲觸發成功":"錨點觸發成功");
             notifyNtfy(c,"Codex 排程觸發成功",quotaNotification(after));
@@ -708,6 +756,38 @@ final class Scheduler {
         return true;
     }
 
+    private static boolean pendingConfirmed(long expected,Snapshot observed,long now){
+        return ScheduleDelivery.pendingConfirmed(expected,observed.primaryResetMs,observed.primaryConfirmed,now);
+    }
+
+    private static void clearChainVerification(Context c){
+        prefs(c).edit().remove(KEY_CHAIN_VERIFY_RESET).remove(KEY_CHAIN_VERIFY_AT)
+                .remove(KEY_CHAIN_RETRY_AT).apply();
+    }
+
+    private static void deferChain(Context c,long at,String reason){
+        prefs(c).edit().putLong(KEY_CHAIN_RETRY_AT,at).apply();
+        scheduleEvent(c,at,reason,EVENT_CHAIN,0);
+    }
+
+    private static void verifyChainLater(Context c,long expected,long at){
+        // Persist both fields before scheduling, so app foreground refresh or
+        // an Android job cannot turn a GET-only verification into another POST.
+        prefs(c).edit().putLong(KEY_CHAIN_VERIFY_RESET,expected)
+                .putLong(KEY_CHAIN_VERIFY_AT,at).remove(KEY_CHAIN_RETRY_AT).apply();
+        scheduleEvent(c,at,"驗證接續是否成功（不重送請求）",EVENT_CHAIN,0);
+    }
+
+    private static void finishChainVerification(Context c,CodexClient.Quota q,Snapshot observed,int remaining){
+        // Commit pending removal, count and next reset together before logs or
+        // network notifications; process death cannot double-count a request.
+        startChainFrom(c,q,Math.max(0,remaining-1));
+        recordConfirmedWindow(c,observed.primaryResetMs);
+        record(c,"已確認上一個 5h 自動接續"+(remaining>1?"，尚餘 "+(remaining-1)+" 次":""));
+        scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
+        notifyNtfy(c,"Codex 自動接續成功",quotaNotification(q));
+    }
+
     private static void runChain(Context c){
         int remaining=chainRemaining(c);
         if(remaining<=0){
@@ -723,33 +803,42 @@ final class Scheduler {
             long now=System.currentTimeMillis();
 
             Snapshot observed=snapshot(c);
-            // A prior request can have an asynchronous quota update. Verify it
-            // before decrementing the remaining continuation count.
+            // Retain a completed request as a pending verification for up to
+            // 15 minutes; check quota only, never spend a second request.
             long expectedReset=prefs(c).getLong(KEY_CHAIN_VERIFY_RESET,0);
             if(expectedReset>0){
-                long verifyAt=prefs(c).getLong(KEY_CHAIN_VERIFY_AT,0);
-                if(now<verifyAt){
-                    scheduleEvent(c,verifyAt,"確認上一個 5h 接續",EVENT_CHAIN,0);
+                if(pendingConfirmed(expectedReset,observed,now)){
+                    finishChainVerification(c,q,observed,remaining);
                     return;
                 }
-                prefs(c).edit().remove(KEY_CHAIN_VERIFY_RESET).remove(KEY_CHAIN_VERIFY_AT).apply();
-                if(observed.primaryConfirmed&&Math.abs(observed.primaryResetMs-expectedReset)<=20_000L){
-                    remaining--;
-                    recordConfirmedWindow(c,observed.primaryResetMs);
-                    record(c,"已確認上一個 5h 自動接續"+(remaining>0?"，尚餘 "+remaining+" 次":""));
-                    startChainFrom(c,q,remaining);
+                if(observed.primaryConfirmed&&observed.primaryResetMs>now){
+                    clearChainVerification(c);
+                    prefs(c).edit().putLong(KEY_CHAIN_RESET,observed.primaryResetMs).apply();
+                    record(c,"已確認不同的有效 5h 視窗，未扣接續次數，等待重置");
                     scheduleNextCustom(c,now+1_000L);
                     return;
                 }
-                record(c,"上一個接續尚未獲官方確認，未扣除接續次數");
-                if(observed.primaryConfirmed&&observed.primaryResetMs>now){
-                    scheduleEvent(c,observed.primaryResetMs+RESET_GRACE_MS,
-                            "等待確認的 5h 視窗結束",EVENT_CHAIN,0);
-                }else{
-                    scheduleEvent(c,now+15*60_000L,"接續確認失敗，稍後再試",EVENT_CHAIN,0);
+                long verifyAt=prefs(c).getLong(KEY_CHAIN_VERIFY_AT,0);
+                if(now<verifyAt){
+                    verifyChainLater(c,expectedReset,verifyAt);
+                    return;
                 }
+                if(now<ScheduleDelivery.verifyDeadline(expectedReset)){
+                    record(c,"接續請求已發送，尚待確認；稍後只查詢用量");
+                    verifyChainLater(c,expectedReset,ScheduleDelivery.nextVerify(expectedReset,now));
+                    return;
+                }
+                clearChainVerification(c);
+                record(c,"接續請求逾確認期限，保留接續次數，稍後重試");
+                deferChain(c,now+RESET_GRACE_MS,"接續確認逾時，稍後重試");
                 return;
             }
+            long retryAt=prefs(c).getLong(KEY_CHAIN_RETRY_AT,0);
+            if(retryAt>now){
+                deferChain(c,retryAt,"接續等待重試時間");
+                return;
+            }
+            prefs(c).edit().remove(KEY_CHAIN_RETRY_AT).apply();
             if(observed.primaryConfirmed && observed.primaryResetMs>now){
                 long reset=observed.primaryResetMs;
                 long triggerAt=Math.max(now+5_000L,reset+RESET_GRACE_MS);
@@ -776,54 +865,41 @@ final class Scheduler {
                 return;
             }
 
-            long requestedAt=System.currentTimeMillis();
+            long requestedAt=System.currentTimeMillis(),expected=requestedAt+FIVE_HOURS_MS;
+            // Write ahead of the network operation; a timeout/process restart
+            // is ambiguous and must not be followed by an immediate POST.
+            if(!prefs(c).edit().putLong(KEY_CHAIN_VERIFY_RESET,expected)
+                    .putLong(KEY_CHAIN_VERIFY_AT,requestedAt+ScheduleDelivery.VERIFY_DELAY_MS).commit())
+                throw new IllegalStateException("無法保存接續請求狀態");
             cli.triggerMinimal();
             Thread.sleep(2_000L);
             CodexClient.Quota after=cli.getQuota();
             if(!newWindowConfirmed(q,after,requestedAt)){
                 storeQuota(c,after,false);
-                long estimated=after.primary==null?0:after.primary.resetAt*1000L;
-                boolean plausible=estimated>0&&Math.abs(estimated-requestedAt-FIVE_HOURS_MS)<=180_000L;
-                if(plausible){
-                    long verificationAt=System.currentTimeMillis()+150_000L;
-                    prefs(c).edit().putLong(KEY_CHAIN_VERIFY_RESET,estimated)
-                            .putLong(KEY_CHAIN_VERIFY_AT,verificationAt).apply();
-                    record(c,"接續請求已完成，稍後確認新 5h 視窗");
-                    scheduleEvent(c,verificationAt,"驗證接續是否成功",EVENT_CHAIN,0);
-                }else{
-                    record(c,"接續請求尚未確認，15 分鐘後重試");
-                    scheduleEvent(c,System.currentTimeMillis()+15*60_000L,
-                            "接續未確認，稍後重試",EVENT_CHAIN,0);
+                Snapshot live=snapshot(c);
+                if(pendingConfirmed(expected,live,System.currentTimeMillis())){
+                    finishChainVerification(c,after,live,remaining);
+                    return;
                 }
+                record(c,"接續請求已完成，稍後只查詢用量以確認新 5h 視窗");
+                verifyChainLater(c,expected,ScheduleDelivery.nextVerify(expected,System.currentTimeMillis()));
                 return;
             }
             storeQuota(c,after,true);
-            remaining--;
-            record(c,"自動接續觸發成功"+(remaining>0?"，尚餘 "+remaining+" 次":""));
-            notifyNtfy(c,"Codex 自動接續成功",quotaNotification(after));
-
-            Snapshot afterObserved=snapshot(c);
-            if(remaining>0 && afterObserved.primaryConfirmed && afterObserved.primaryResetMs>System.currentTimeMillis()){
-                long nextTrigger=afterObserved.primaryResetMs+RESET_GRACE_MS;
-                if(chainWouldBlockNextAnchor(c,nextTrigger)){
-                    clearChain(c);
-                    ScheduleConfig.Slot next=ScheduleConfig.nextAnchor(c,nextTrigger+1_000L);
-                    record(c,"後續接續停止：保留下個固定錨點 "+(next==null?"":formatTime(next.whenMs)));
-                }else{
-                    prefs(c).edit()
-                            .putInt(KEY_CHAIN_REMAINING,remaining)
-                            .putLong(KEY_CHAIN_RESET,afterObserved.primaryResetMs)
-                            .apply();
-                }
-            }else{
-                clearChain(c);
-            }
+            startChainFrom(c,after,Math.max(0,remaining-1));
+            record(c,"自動接續觸發成功"+(remaining>1?"，尚餘 "+(remaining-1)+" 次":""));
             scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
+            notifyNtfy(c,"Codex 自動接續成功",quotaNotification(after));
         }catch(Exception e){
             record(c,"自動接續失敗: "+safe(e));
             notifyNtfy(c,"Codex 自動接續錯誤",safe(e));
-            scheduleEvent(c,System.currentTimeMillis()+5*60_000L,
-                    "自動接續 5 分鐘後重試",EVENT_CHAIN,0);
+            long pending=prefs(c).getLong(KEY_CHAIN_VERIFY_RESET,0);
+            if(pending>0&&System.currentTimeMillis()<ScheduleDelivery.verifyDeadline(pending))
+                verifyChainLater(c,pending,ScheduleDelivery.nextVerify(pending,System.currentTimeMillis()));
+            else{
+                clearChainVerification(c);
+                deferChain(c,System.currentTimeMillis()+5*60_000L,"自動接續 5 分鐘後重試");
+            }
         }
     }
 
@@ -837,10 +913,10 @@ final class Scheduler {
                 record(c,"未啟動自動接續：會影響下一錨點 "+(next==null?"":formatTime(next.whenMs)));
                 return;
             }
-            prefs(c).edit()
-                    .putInt(KEY_CHAIN_REMAINING,count)
-                    .putLong(KEY_CHAIN_RESET,s.primaryResetMs)
-                    .apply();
+            if(!prefs(c).edit()
+                    .remove(KEY_CHAIN_VERIFY_RESET).remove(KEY_CHAIN_VERIFY_AT).remove(KEY_CHAIN_RETRY_AT)
+                    .putInt(KEY_CHAIN_REMAINING,count).putLong(KEY_CHAIN_RESET,s.primaryResetMs).commit())
+                throw new IllegalStateException("無法儲存已確認接續狀態");
         }else{
             clearChain(c);
         }
@@ -848,7 +924,7 @@ final class Scheduler {
 
     private static void clearChain(Context c){
         prefs(c).edit().remove(KEY_CHAIN_REMAINING).remove(KEY_CHAIN_RESET)
-                .remove(KEY_CHAIN_VERIFY_RESET).remove(KEY_CHAIN_VERIFY_AT).apply();
+                .remove(KEY_CHAIN_VERIFY_RESET).remove(KEY_CHAIN_VERIFY_AT).remove(KEY_CHAIN_RETRY_AT).commit();
     }
 
     /**
@@ -885,7 +961,14 @@ final class Scheduler {
         long when=next(c),now=System.currentTimeMillis();
         if(when>0&&when<=now+2_000L){repairBackgroundSchedule(c);return;}
         if(MODE_AUTO.equals(mode(c)))scheduleAutoFromQuota(c,q);
-        else if(MODE_CUSTOM.equals(mode(c)))scheduleNextCustom(c,now+1_000L);
+        else if(MODE_CUSTOM.equals(mode(c))){
+            int remaining=chainRemaining(c);
+            long expected=prefs(c).getLong(KEY_CHAIN_VERIFY_RESET,0);
+            Snapshot observed=snapshot(c);
+            if(remaining>0&&pendingConfirmed(expected,observed,now))
+                finishChainVerification(c,q,observed,remaining);
+            else scheduleNextCustom(c,now+1_000L);
+        }
     }
 
     private static boolean handleLateAnchor(Context c,long now){
@@ -927,6 +1010,13 @@ final class Scheduler {
 
         Snapshot s=snapshot(c);
         long now=System.currentTimeMillis();
+        long pending=prefs(c).getLong(KEY_AUTO_VERIFY,0);
+        if(pending>0){
+            long at=prefs(c).getLong(KEY_AUTO_VERIFY_AT,0);
+            verifyAutoLater(c,pending,Math.max(now+1000L,at));return;
+        }
+        long retry=prefs(c).getLong(KEY_AUTO_RETRY_AT,0);
+        if(retry>now&&!s.primaryConfirmed){scheduleEvent(c,retry,"等候自動重試",EVENT_AUTO,0);return;}
         if(s.primaryConfirmed && s.primaryResetMs>now){
             scheduleEvent(c,s.primaryResetMs+RESET_GRACE_MS,"5 小時視窗重置後",EVENT_AUTO,0);
         }else if(s.secondaryActive && s.secondaryUsed>=100.0 && s.secondaryResetMs>now){
@@ -939,6 +1029,13 @@ final class Scheduler {
     private static void scheduleAutoFromQuota(Context c,CodexClient.Quota q){
         long now=System.currentTimeMillis();
         Snapshot s=snapshot(c);
+        long pending=prefs(c).getLong(KEY_AUTO_VERIFY,0);
+        if(pending>0){
+            long at=prefs(c).getLong(KEY_AUTO_VERIFY_AT,0);
+            verifyAutoLater(c,pending,Math.max(now+1000L,at));return;
+        }
+        long retry=prefs(c).getLong(KEY_AUTO_RETRY_AT,0);
+        if(retry>now&&!s.primaryConfirmed){scheduleEvent(c,retry,"等候自動重試",EVENT_AUTO,0);return;}
         if(s.primaryConfirmed && s.primaryResetMs>now){
             scheduleEvent(c,s.primaryResetMs+RESET_GRACE_MS,"5 小時視窗重置後",EVENT_AUTO,0);
         }else if(q.secondary!=null&&q.secondary.usedPercent>=100.0&&q.secondary.resetAt>0){
@@ -1003,7 +1100,12 @@ final class Scheduler {
         long previous=before.primary==null?0:before.primary.resetAt*1000L;
         // Don't mistake a completed request in an already-running 5h window
         // for a new one, even if the remaining quota still rounds to 100%.
-        return reset>previous+90_000L && Math.abs(reset-requestedAt-FIVE_HOURS_MS)<=180_000L;
+        // A 100% remaining quota after a POST may still be the server's idle
+        // placeholder. Only actual consumption is instant evidence; zero-used
+        // windows are confirmed by a stable follow-up observation.
+        return after.primary.usedPercent>0.0001
+                && (before.primary==null||before.primary.usedPercent<=0.0001||reset>previous+90_000L)
+                && Math.abs(reset-requestedAt-FIVE_HOURS_MS)<=180_000L;
     }
 
     private static void runRecovery(Context c){
@@ -1020,7 +1122,7 @@ final class Scheduler {
                 // The first post-trigger quota may still look like an idle
                 // now+5h placeholder. After >=2 minutes a fixed reset proves
                 // this was actually started, without posting another request.
-                if(live.primaryConfirmed && Math.abs(live.primaryResetMs-verifyReset)<=20_000L){
+                if(pendingConfirmed(verifyReset,live,now)){
                     clearRecovery(c);
                     recordConfirmedWindow(c,live.primaryResetMs);
                     record(c,"新 5h 已由穩定重置時間確認，接續排程恢復");
@@ -1028,13 +1130,18 @@ final class Scheduler {
                     startChainFrom(c,quota,autoCount);
                     scheduleNextCustom(c,now+1_000L);
                 }else{
-                    if(POLICY_SKIP.equals(missedPolicy(c))){
-                        clearRecovery(c);
-                        record(c,"伺服器未確認新視窗，依設定取消今日接續");
-                    }else{
+                    if(live.primaryConfirmed&&live.primaryResetMs>now){
                         prefs(c).edit().remove(KEY_VERIFY_RESET)
-                                .putLong(KEY_RECOVERY_AT,now+15*60_000L).apply();
-                        record(c,"伺服器的重置時間仍未固定，15 分鐘後再檢查");
+                                .putLong(KEY_RECOVERY_AT,live.primaryResetMs+RESET_GRACE_MS).apply();
+                        record(c,"已確認不同有效視窗，補接續等待重置");
+                    }else if(now<ScheduleDelivery.verifyDeadline(verifyReset)){
+                        prefs(c).edit().putLong(KEY_RECOVERY_AT,ScheduleDelivery.nextVerify(verifyReset,now)).apply();
+                        record(c,"新視窗尚待確認；只查詢用量");
+                    }else if(POLICY_SKIP.equals(missedPolicy(c))){
+                        clearRecovery(c);record(c,"伺服器未確認新視窗，依設定取消今日接續");
+                    }else{
+                        prefs(c).edit().remove(KEY_VERIFY_RESET).putLong(KEY_RECOVERY_AT,now+RESET_GRACE_MS).apply();
+                        record(c,"確認逾時，稍後補接續");
                     }
                     scheduleNextCustom(c,now+1_000L);
                 }
@@ -1055,7 +1162,9 @@ final class Scheduler {
                 return;
             }
             CodexClient cli=new CodexClient(c);
-            long requestedAt=System.currentTimeMillis();
+            long requestedAt=System.currentTimeMillis(),expected=requestedAt+FIVE_HOURS_MS;
+            if(!prefs(c).edit().putLong(KEY_VERIFY_RESET,expected).putLong(KEY_RECOVERY_AT,requestedAt+ScheduleDelivery.VERIFY_DELAY_MS).commit())
+                throw new IllegalStateException("無法保存補接續請求狀態");
             cli.triggerMinimal();
             Thread.sleep(2_000L);
             CodexClient.Quota after=cli.getQuota();
@@ -1068,13 +1177,8 @@ final class Scheduler {
                 scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
             }else{
                 storeQuota(c,after,false);
-                long actualReset=after.primary==null?0:after.primary.resetAt*1000L;
-                boolean plausible=actualReset>0&&Math.abs(actualReset-requestedAt-FIVE_HOURS_MS)<=180_000L;
-                SharedPreferences.Editor editor=prefs(c).edit();
-                if(plausible)editor.putLong(KEY_VERIFY_RESET,actualReset);
-                else editor.remove(KEY_VERIFY_RESET);
-                editor.putLong(KEY_RECOVERY_AT,System.currentTimeMillis()+(plausible?150_000L:15*60_000L)).apply();
-                record(c,plausible?"補接續請求已完成，稍後驗證新視窗":"補接續未確認，15 分鐘後再檢查");
+                prefs(c).edit().putLong(KEY_RECOVERY_AT,ScheduleDelivery.nextVerify(expected,System.currentTimeMillis())).apply();
+                record(c,"補接續請求已完成，稍後只查詢用量驗證新視窗");
                 scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
             }
         }catch(Exception e){
@@ -1196,7 +1300,7 @@ final class Scheduler {
             long now=System.currentTimeMillis();
             long verifying=p.getLong(KEY_RESUME_VERIFY,0);
             if(verifying>0){
-                if(live.primaryConfirmed&&Math.abs(live.primaryResetMs-verifying)<=20_000L){
+                if(pendingConfirmed(verifying,live,now)){
                     prefs(c).edit().putString(KEY_RESUME_DONE_DAY,date).apply();
                     clearResumePending(c);
                     recordConfirmedWindow(c,live.primaryResetMs);
@@ -1204,8 +1308,12 @@ final class Scheduler {
                     startChainFrom(c,before,count);
                     scheduleNextCustom(c,now+1_000L);
                 }else{
-                    record(c,"首次接續尚待伺服器確認，15 分鐘後再驗證");
-                    delayResume(c,date,count,now+15*60_000L,0);
+                    if(live.primaryConfirmed&&live.primaryResetMs>now)
+                        delayResume(c,date,count,live.primaryResetMs+RESET_GRACE_MS,0);
+                    else if(now<ScheduleDelivery.verifyDeadline(verifying))
+                        delayResume(c,date,count,ScheduleDelivery.nextVerify(verifying,now),verifying);
+                    else delayResume(c,date,count,now+RESET_GRACE_MS,0);
+                    record(c,"首次接續尚待伺服器確認，依確認期限再檢查");
                 }
                 return;
             }
@@ -1219,7 +1327,9 @@ final class Scheduler {
                 delayResume(c,date,count,now+15*60_000L,0);
                 return;
             }
-            long requestedAt=System.currentTimeMillis();
+            long requestedAt=System.currentTimeMillis(),expected=requestedAt+FIVE_HOURS_MS;
+            if(!p.edit().putLong(KEY_RESUME_VERIFY,expected).putLong(KEY_RESUME_NEXT_AT,requestedAt+ScheduleDelivery.VERIFY_DELAY_MS).commit())
+                throw new IllegalStateException("無法保存首次接續請求狀態");
             cli.triggerMinimal();
             Thread.sleep(2_000L);
             CodexClient.Quota after=cli.getQuota();
@@ -1233,15 +1343,15 @@ final class Scheduler {
                 scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
             }else{
                 storeQuota(c,after,false);
-                long reset=after.primary==null?0:after.primary.resetAt*1000L;
-                boolean plausible=reset>0&&Math.abs(reset-requestedAt-FIVE_HOURS_MS)<=180_000L;
-                record(c,plausible?"首次接續請求完成，稍後驗證新視窗":"首次接續未確認，稍後重試");
-                delayResume(c,date,count,System.currentTimeMillis()+(plausible?150_000L:15*60_000L),
-                        plausible?reset:0);
+                record(c,"首次接續請求完成，稍後只查詢用量確認新視窗");
+                delayResume(c,date,count,ScheduleDelivery.nextVerify(expected,System.currentTimeMillis()),expected);
             }
         }catch(Exception e){
             record(c,"首次 5h 接續失敗："+safe(e));
-            delayResume(c,date,count,System.currentTimeMillis()+15*60_000L,0);
+            long expected=p.getLong(KEY_RESUME_VERIFY,0),now=System.currentTimeMillis();
+            if(expected>0&&now<ScheduleDelivery.verifyDeadline(expected))
+                delayResume(c,date,count,ScheduleDelivery.nextVerify(expected,now),expected);
+            else delayResume(c,date,count,now+15*60_000L,0);
         }
     }
 
@@ -1254,11 +1364,13 @@ final class Scheduler {
 
         int remaining=chainRemaining(c);
         long reset=chainResetMs(c);
-        long verifying=prefs(c).getLong(KEY_CHAIN_VERIFY_AT,0);
-        long chainMs=remaining>0&&verifying>0?
-                Math.max(afterMs+1_000L,verifying):
-                (remaining>0&&reset>0)?Math.max(afterMs+1_000L,reset+RESET_GRACE_MS):Long.MAX_VALUE;
-        if(chainMs!=Long.MAX_VALUE && chainWouldBlockNextAnchor(c,chainMs)){
+        long verifying=prefs(c).getLong(KEY_CHAIN_VERIFY_AT,0),retryAt=prefs(c).getLong(KEY_CHAIN_RETRY_AT,0);
+        Snapshot observed=snapshot(c);
+        long active=observed.primaryConfirmed&&observed.primaryResetMs>System.currentTimeMillis()?observed.primaryResetMs:0;
+        long chainMs=remaining>0?ScheduleDelivery.nextChain(afterMs,reset,active,verifying,retryAt,RESET_GRACE_MS):Long.MAX_VALUE;
+        // A confirmation GET cannot block a new 5h window; only POSTs need
+        // the next-anchor collision test.
+        if(verifying<=0&&chainMs!=Long.MAX_VALUE && chainWouldBlockNextAnchor(c,chainMs)){
             clearChain(c);
             remaining=0;
             chainMs=Long.MAX_VALUE;
@@ -1280,7 +1392,7 @@ final class Scheduler {
                     "錯過錨點 · 今日補接續，後續自動 "+recoveryCount+" 次";
             scheduleEvent(c,recoveryMs,reason,EVENT_RECOVERY,recoveryCount);
         }else if(chainMs<=anchorMs && chainMs<=resumeMs){
-            scheduleEvent(c,chainMs,"自動接續，尚餘 "+remaining+" 次",EVENT_CHAIN,0);
+            scheduleEvent(c,chainMs,verifying>0?"驗證接續是否成功（不重送請求）":retryAt>0&&chainMs==retryAt?"接續等待重試時間":"自動接續，尚餘 "+remaining+" 次",EVENT_CHAIN,0);
          }else if(resumeMs<=anchorMs){
             SharedPreferences.Editor e=prefs(c).edit()
                     .putString(KEY_RESUME_PENDING_DAY,resume.date)
@@ -1449,7 +1561,7 @@ final class Scheduler {
         return !q.allowed || (q.secondary!=null&&q.secondary.usedPercent>=100.0);
     }
 
-    private static void storeQuota(Context c,CodexClient.Quota q,boolean confirmBecauseTriggered){
+    private static synchronized void storeQuota(Context c,CodexClient.Quota q,boolean confirmBecauseTriggered){
         SharedPreferences p=prefs(c);
         long now=System.currentTimeMillis();
         long previousCheck=p.getLong(KEY_LAST_CHECK,0);
@@ -1465,23 +1577,20 @@ final class Scheduler {
                 previousWeeklyUsed-q.secondary.usedPercent>2.0 && !naturalWeekly;
 
         boolean confirmed=false;
-        long newReset=0;
+        long newReset=0,candidate=0,candidateAt=0;
         if(q.primary!=null){
             newReset=q.primary.resetAt*1000L;
-            if(confirmBecauseTriggered || q.primary.usedPercent>0.0001){
-                confirmed=true;
-            }else if(previousConfirmed && previousReset>now &&
-                    Math.abs(newReset-previousReset)<=120_000L){
-                confirmed=true;
-            }else if(previousCheck>0 && previousReset>0){
-                long elapsed=Math.max(0,now-previousCheck);
-                long slide=Math.abs(newReset-previousReset);
-                // Idle placeholder: reset moves almost one-for-one with each GET.
-                // Real active window: reset remains essentially fixed.
-                if(previousReset>now && elapsed>=120_000L && elapsed<=6*3600_000L && slide<=Math.max(10_000L,elapsed/5)){
-                    confirmed=true;
-                }
+            candidate=p.getLong(KEY_PRIMARY_CANDIDATE,previousReset);
+            candidateAt=p.getLong(KEY_PRIMARY_CANDIDATE_AT,previousCheck);
+            // Track a candidate across intervening foreground/background polls.
+            // A rolling idle reset must not become confirmed simply from a POST.
+            if(!ScheduleDelivery.sameCandidate(candidate,newReset)||candidateAt<=0||candidateAt>now
+                    ||now-candidateAt>6*3600_000L){
+                candidate=newReset;candidateAt=now;
             }
+            confirmed=confirmBecauseTriggered||q.primary.usedPercent>0.0001
+                    ||(previousConfirmed&&previousReset>now&&Math.abs(newReset-previousReset)<=120_000L)
+                    ||ScheduleDelivery.stableObservation(candidateAt,candidate,now,newReset);
         }
 
         // A global reset can replace a confirmed 5h window with a zero-usage
@@ -1489,10 +1598,11 @@ final class Scheduler {
         // the old confirmed window or its 5h forecast line across that event.
         if(unexpectedWeeklyRefresh && q.primary!=null &&
                 q.primary.usedPercent<=0.0001){
-            confirmed=false;
+            confirmed=false;candidate=newReset;candidateAt=now;
         }
 
         SharedPreferences.Editor e=p.edit()
+                .putLong(KEY_PRIMARY_CANDIDATE,candidate).putLong(KEY_PRIMARY_CANDIDATE_AT,candidateAt)
                 .putString(KEY_PLAN,q.plan)
                 .putBoolean(KEY_ALLOWED,q.allowed)
                 .putBoolean(KEY_LIMIT_REACHED,q.limitReached)

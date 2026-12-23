@@ -6,6 +6,30 @@ package com.christorng.androidcodextools;
 final class ScheduleDelivery {
     static final long GRACE_MS=15*60_000L;
     static final long FIVE_HOURS_MS=5*60*60_000L;
+    static final long VERIFY_DELAY_MS=150_000L;
+    static final long VERIFY_TIMEOUT_MS=15*60_000L;
+    static final long STABLE_RESET_MS=45_000L;
+    // Compare against the first matching observation, not the latest poll.
+    // A sliding now+5h placeholder will move beyond STABLE_RESET_MS.
+    static boolean sameCandidate(long reset,long nextReset){
+        return reset>0&&nextReset>0&&Math.abs(reset-nextReset)<=STABLE_RESET_MS;
+    }
+    static boolean stableObservation(long firstAt,long candidate,long now,long reset){
+        return firstAt>0&&now-firstAt>=120_000L&&reset>now&&sameCandidate(candidate,reset);
+    }
+    static boolean pendingConfirmed(long expected,long reset,boolean confirmed,long now){
+        return expected>0&&confirmed&&reset>now&&Math.abs(reset-expected)<=180_000L;
+    }
+    static long verifyDeadline(long expected){return expected-FIVE_HOURS_MS+VERIFY_TIMEOUT_MS;}
+    static long nextVerify(long expected,long now){
+        return Math.max(now+1000L,Math.min(now+VERIFY_DELAY_MS,verifyDeadline(expected)));
+    }
+    static long nextChain(long after,long chainReset,long activeReset,long verifyAt,long retryAt,long grace){
+        if(verifyAt>0)return Math.max(after+1000L,verifyAt);
+        long reset=Math.max(chainReset,activeReset);
+        if(reset<=0&&retryAt<=0)return Long.MAX_VALUE;
+        return Math.max(after+1000L,Math.max(reset>0?reset+grace:0,retryAt));
+    }
     static boolean isDue(long expected,long current,long now){
         return expected>0&&Math.abs(current-expected)<=2_000L&&now+2_000L>=expected;
     }

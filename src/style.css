@@ -171,3 +171,11 @@ button.primary{color:#fff;background:var(--blue);border-color:var(--blue)}
 .day-resume-row[hidden],.rule-card[hidden],.rule-chain[hidden],.time-input[hidden]{display:none!important}
 
 #account[hidden],#android-exact[hidden],#android-battery[hidden]{display:none}
+
+/* The history viewport scrolls independently above the event list. Day slots
+   are lightweight until near the viewport; native vertical gestures stay enabled. */
+.history-charts{display:block;flex:1 1 260px;min-height:0;overflow-y:auto;overscroll-behavior-y:contain;overflow-anchor:none;touch-action:pan-y}
+#history-days{display:block}
+.history-chart{height:var(--history-day-height,160px);min-height:0;touch-action:pan-y!important;overflow:hidden}
+.history-chart canvas,.history-chart>div{touch-action:pan-y!important}
+@media(min-width:940px){.history-charts{min-height:0}}

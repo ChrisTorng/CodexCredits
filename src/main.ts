@@ -52,7 +52,7 @@ app.innerHTML=[
 '<section class="card editor-card"><div class="card-title"><strong>明天</strong><button class="small" id="tomorrow-edit">編輯</button></div><p id="tomorrow-summary">使用每週預設</p></section>',
 '</main>',
 '<main class="page history-page" id="page-history">',
-'<div class="history-charts"><div class="history-chart" id="yesterday-chart"></div><div class="history-chart" id="today-chart"></div></div>',
+'<div class="history-charts" id="history-scroll" aria-label="每日用量歷程"><div id="history-days"></div></div>',
 
 '<section class="card history-events"><h2>事件與採樣</h2><div id="event-list">尚無用量採樣</div></section>',
 '</main>',
@@ -145,10 +145,90 @@ let draft:Rule[]=[];
 let overrideOn=false;
 let resumeAutoCount:number|null=null;
 const charts:Record<string,echarts.ECharts>={};
-const chartIds=["primary-chart","weekly-chart","yesterday-chart","today-chart"] as const;
 const getChart=(id:string)=>charts[id]??(charts[id]=echarts.init($(id),undefined,{renderer:"canvas"}));
-// Hidden pages have no layout box. Let ECharts resize only the visible instances.
-const resizeVisibleCharts=()=>{for(const id of chartIds){if($(id).getClientRects().length)charts[id]?.resize();}};
+// History uses lightweight day placeholders; only the viewport and its two
+// neighbouring days own charts/canvases. Retain the scroll anchor across refreshes.
+let historyDays:string[]=[],historyRowHeight=160,historyInitialized=false,historyFrame=0;
+let historyAnalysis:{windows:ReturnType<typeof interruptAtNextReset>;weekly:ReturnType<typeof observedQuotaWindows>}|null=null;
+const historyScroll=$("history-scroll");
+const historyKey=(id:string)=>id.startsWith("history-day-");
+function disposeHistory(id:string){charts[id]?.dispose();delete charts[id];}
+function historyAtEnd(){return historyScroll.scrollHeight-historyScroll.clientHeight-historyScroll.scrollTop<6;}
+function historyDayKeys():string[]{
+ const current=today(),d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate()-1);
+ for(const row of [...samples,...events]){
+  const t=new Date(row.at);if(!Number.isFinite(t.getTime()))continue;t.setHours(0,0,0,0);
+  if(t<d)d.setTime(t.getTime());
+ }
+ const keys:string[]=[];
+ for(;d.getTime()<=new Date(current+"T23:59:59").getTime();d.setDate(d.getDate()+1)){
+  const k=[d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-");
+  keys.push(k);
+ }
+ return keys;
+}
+function syncHistoryDays(reloadDays=false){
+ if(!historyScroll.clientHeight)return;
+ const days=reloadDays||!historyDays.length?historyDayKeys():historyDays,height=Math.max(112,Math.floor(historyScroll.clientHeight/2));
+ const changed=days.join("|")!==historyDays.join("|"),resized=height!==historyRowHeight;
+ if(!changed&&!resized&&historyInitialized)return;
+ const follow=!historyInitialized||historyAtEnd();
+ const priorIndex=Math.min(historyDays.length-1,Math.max(0,Math.floor(historyScroll.scrollTop/historyRowHeight)));
+ const priorDay=historyDays[priorIndex],fraction=(historyScroll.scrollTop-priorIndex*historyRowHeight)/historyRowHeight;
+ if(changed){
+  for(const id of Object.keys(charts))if(historyKey(id))disposeHistory(id);
+  historyDays=days;
+  $("history-days").replaceChildren(...days.map(day=>{
+   const el=document.createElement("div");el.id="history-day-"+day;el.className="history-chart";
+   el.dataset.day=day;el.setAttribute("aria-label",day+" 用量圖表");return el;
+  }));
+ }
+ historyRowHeight=height;historyScroll.style.setProperty("--history-day-height",height+"px");
+ const index=historyDays.indexOf(priorDay);
+ historyScroll.scrollTop=follow?historyScroll.scrollHeight-historyScroll.clientHeight:Math.max(0,(Math.max(0,index)+fraction)*height);
+ historyInitialized=true;
+}
+function refreshHistoryAnalysis(){
+ const u=snapshot?.usage,now=Date.now();
+ const observed=actualFiveHourWindows(samples,u?.five_reset,!!u?.primary_confirmed,now);
+ historyAnalysis={windows:interruptAtNextReset([...observed,...eventConfirmedFiveHourWindows(events,observed,now)]),
+  weekly:observedQuotaWindows(samples,"weekly",u?.weekly_reset,false,now)};
+}
+function renderVisibleHistory(force=false){
+ if(!historyScroll.clientHeight||!snapshot)return;
+ syncHistoryDays(force);if(!historyAnalysis||force)refreshHistoryAnalysis();
+ const first=Math.max(0,Math.floor(historyScroll.scrollTop/historyRowHeight)-1),
+  last=Math.min(historyDays.length-1,Math.ceil((historyScroll.scrollTop+historyScroll.clientHeight)/historyRowHeight));
+ const needed=new Set(historyDays.slice(first,last+1).map(d=>"history-day-"+d));
+ for(const id of Object.keys(charts))if(historyKey(id)&&!needed.has(id))disposeHistory(id);
+ for(const day of historyDays.slice(first,last+1)){
+  const id="history-day-"+day;
+  if(!charts[id]||force)paintHistory(id,day);
+ }
+}
+historyScroll.addEventListener("scroll",()=>{
+ if(historyFrame)return;
+ historyFrame=requestAnimationFrame(()=>{
+  historyFrame=0;
+  for(const id of Object.keys(charts))if(historyKey(id))charts[id].dispatchAction({type:"hideTip"});
+  renderVisibleHistory();
+ });
+},{passive:true});
+// Vertical touch is a scroll gesture; suppress ECharts' move handlers while
+// keeping the browser's native pan-y action. A deliberate tap still shows a tip.
+let historyTouch:{x:number;y:number;vertical:boolean}|null=null;
+historyScroll.addEventListener("touchstart",e=>{const p=e.touches[0];if(p)historyTouch={x:p.clientX,y:p.clientY,vertical:false};},{capture:true,passive:true});
+historyScroll.addEventListener("touchmove",e=>{const p=e.touches[0],g=historyTouch;if(!p||!g)return;
+ if(Math.abs(p.clientY-g.y)>6&&Math.abs(p.clientY-g.y)>Math.abs(p.clientX-g.x))g.vertical=true;
+ if(g.vertical)e.stopPropagation();
+},{capture:true,passive:true});
+historyScroll.addEventListener("touchend",e=>{if(historyTouch?.vertical)e.stopPropagation();historyTouch=null;},{capture:true,passive:true});
+historyScroll.addEventListener("touchcancel",()=>{historyTouch=null;},{passive:true});
+// Hidden pages have no layout box; resize only the small set of live canvases.
+const resizeVisibleCharts=()=>{
+ if(historyScroll.clientHeight&&snapshot){syncHistoryDays();renderVisibleHistory();}
+ for(const [id,chart] of Object.entries(charts))if(document.getElementById(id)?.getClientRects().length)chart.resize();
+};
 const safeRemaining=(used:number|null|undefined)=>used==null?null:Math.max(0,Math.min(100,100-used));
 const percent=(used:number|null|undefined)=>{const n=safeRemaining(used);return n==null?"—":Math.round(n)+"% 剩餘"};
 const fdate=compactLocalDateTime;
@@ -289,8 +369,8 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
      chartTooltipPosition(point,size.viewSize,size.contentSize),
     valueFormatter:(v:unknown)=>typeof v==="number"?Math.round(v)+"% 剩餘":String(v)},
   series:[
-   {name:"理想剩餘",type:"line",data:ideal,showSymbol:false,silent:true,lineStyle:{color,type:"dashed",width:1.5,opacity:.8},areaStyle:{color,opacity:.08}},
-   {name:"實際剩餘",type:"line",data:valid?actual:[],showSymbol:false,connectNulls:false,lineStyle:{width:2.4,color},itemStyle:{color},areaStyle:{color,opacity:.18},
+   {name:"理想剩餘",type:"line",data:ideal,showSymbol:false,silent:true,lineStyle:{color,type:"dashed",width:1.5,opacity:.8}},
+   {name:"實際剩餘",type:"line",data:valid?actual:[],showSymbol:false,connectNulls:false,lineStyle:{width:2.4,color},itemStyle:{color},
     markLine:valid?{symbol:["none","none"],silent:true,label:{show:false},
       lineStyle:{color:p.grid,width:1,type:"solid"},
       data:[{xAxis:start},{xAxis:until},...ticks.map(t=>({xAxis:t})),...creditMarker,...(inWindow?[{xAxis:now,lineStyle:{color:p.text,type:"dashed",width:1}}]:[])]}:undefined}
@@ -304,20 +384,17 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
   }]
  },true);
 }
-function paintHistory(id:string,offset:number){
+function paintHistory(id:string,dateKey:string){
  const chart=getChart(id),p=chartPalette();
- const day=new Date();day.setHours(0,0,0,0);day.setDate(day.getDate()+offset);
+ const day=new Date(dateKey+"T00:00:00");
  const following=new Date(day);following.setDate(following.getDate()+1);
  const start=day.getTime(),end=following.getTime(),now=Date.now();
- const u=snapshot?.usage;
- const history=actualFiveHourWindows(samples,u?.five_reset,!!u?.primary_confirmed,now);
- const triggered=eventConfirmedFiveHourWindows(events,history,now);
- // Configured schedule guides are not treated as evidence of execution.
- const windows=interruptAtNextReset([...history,...triggered]).filter(w=>w.start<=now&&w.end>start&&w.start<end);
+ // Prepared once per data update. An old day is rendered only near the viewport.
+ const windows=(historyAnalysis?.windows??[]).filter(w=>w.start<=now&&w.end>start&&w.start<end);
  const lines=historyObservationLines(samples,windows,start,end,snapshot?.settings.sampling_minutes??10);
- const weeklyWindows=observedQuotaWindows(samples,"weekly",u?.weekly_reset,false,now).filter(w=>w.end>start&&w.start<end);
+ const weeklyWindows=(historyAnalysis?.weekly??[]).filter(w=>w.end>start&&w.start<end);
  const boundaries=windowBoundaries(windows,start,end);
- const guides=historyScheduleGuides(allRules(today(offset)),start,end);
+ const guides=historyScheduleGuides(allRules(dateKey),start,end);
  const labels=readableBoundaries(guides.length?guides:boundaries,start,end,chart.getWidth()-12);
  const plotWidth=Math.max(1,chart.getWidth()-10);
  const graphics=labels.map(t=>({
@@ -341,15 +418,15 @@ function paintHistory(id:string,offset:number){
  }));
  chart.setOption({
   animation:false,backgroundColor:"transparent",graphic:graphics,
-  title:{text:offset===0?"今天":"昨天",left:8,top:5,textStyle:{fontSize:12,color:p.text}},
-  legend:{data:palette.map(x=>x[0]),top:2,right:8,textStyle:{fontSize:10,color:p.text},itemWidth:12,itemHeight:3},
+  title:{text:(dateKey===today()?"今天 ":dateKey===today(-1)?"昨天 ":"")+(day.getMonth()+1)+"/"+day.getDate(),left:8,top:5,textStyle:{fontSize:12,color:p.text}},
+  legend:{data:palette.map(x=>x[0]),top:2,right:8,textStyle:{fontSize:10,color:p.text},itemWidth:12,itemHeight:3,icon:"rect"},
   grid:{left:5,right:5,top:24,bottom:20},
   xAxis:{type:"time",min:start,max:end,interval:6*3600000,
    axisLabel:{show:false,fontSize:9,color:p.text,hideOverlap:true,
     formatter:(v:number)=>clockLabel(v)},
    axisLine:{show:false},splitLine:{show:false},axisTick:{show:false}},
   yAxis:{type:"value",min:0,max:100,interval:50,axisLabel:{show:false},axisLine:{show:false},splitLine:{lineStyle:{color:p.grid}}},
-  tooltip:{trigger:"axis",confine:true,
+  tooltip:{trigger:"axis",triggerOn:matchMedia("(pointer: coarse)").matches?"click":"mousemove|click",confine:true,
     position:(point:number[],_params:unknown,_dom:unknown,_rect:unknown,size:{viewSize:number[];contentSize:number[]})=>
      chartTooltipPosition(point,size.viewSize,size.contentSize),
     valueFormatter:(value:unknown)=>typeof value==="number"?Math.round(value)+"% 剩餘":String(value)},
@@ -380,7 +457,7 @@ function draw(){
   paintQuota("weekly-chart",u?.weekly,u?.weekly_reset,true,true);
  }
  if($("page-history").classList.contains("visible")){
-  paintHistory("yesterday-chart",-1);paintHistory("today-chart",0);
+  renderVisibleHistory(true);
  }
 }
 let requestedLoginPage=false;
