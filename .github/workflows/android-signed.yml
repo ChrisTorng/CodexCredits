@@ -16,7 +16,7 @@ permissions:
   contents: write
 jobs:
   signed-apk:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +53,12 @@ jobs:
           python3 scripts/prepare_app_icons.py
       - run: npm install
       - run: npm run test:charts
+      - run: npm run build
+      - name: Test Android-sized UI with mocked native login and Back
+        run: |
+          python3 -m pip install --quiet playwright==1.51.0
+          python3 -m playwright install --with-deps --only-shell chromium
+          python3 tests/android-ui-test.py
       - name: Test Android alarm delivery and missed slots
         run: |
           mkdir -p "$RUNNER_TEMP/schedule-test"
@@ -70,11 +76,6 @@ jobs:
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           npm run tauri -- android build --apk --target aarch64 --config src-tauri/tauri.android.conf.json
-      - name: Test Android-sized UI with mocked native login and Back
-        run: |
-          python3 -m pip install --quiet playwright==1.51.0
-          python3 -m playwright install --with-deps --only-shell chromium
-          python3 tests/android-ui-test.py
       - name: Verify signed release APK
         run: |
           set -euo pipefail
