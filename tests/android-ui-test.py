@@ -1,0 +1,97 @@
+"""Offline browser regression: Android-sized UI and mocked Tauri IPC.
+No real login credentials, network authentication or quota reset is used."""
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from playwright.sync_api import sync_playwright, expect
+
+app = Path("dist").resolve()
+assert (app/"index.html").is_file()
+server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(app)))
+Thread(target=server.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{server.server_port}/"
+mock = r"""
+(() => {
+ const settings={mode:'off',missed_anchor_policy:'next_slot',sampling_minutes:10,retention_days:30,rules:[],overrides:{},ntfy_topic:'',theme:'system',native_notify_enabled:false};
+ let signed=false;
+ let usage=null;
+ const now=Date.now(),isot=n=>new Date(n).toISOString();
+ const history=[{at:isot(now-1200000),five_hour:1,weekly:18,five_reset:isot(now+3600000),weekly_reset:isot(now+86400000)},
+ {at:isot(now-600000),five_hour:2,weekly:18,five_reset:isot(now+3600000),weekly_reset:isot(now+86400000)}];
+ const snapshot=()=>({settings,usage,credits:signed?{count:1,available:[{id:'test',title:'Test',description:'Mock only',expires_at:isot(now+86400000)}]}:null,
+ global:null,armed:false,ntfy_status:'',next:null,error:null,signed_in:signed});
+ window.mockCalls=[];
+ window.__TAURI_INTERNALS__={
+   transformCallback:()=>1,unregisterCallback:()=>{},invoke:async(cmd,args)=>{
+    window.mockCalls.push(cmd);
+    if(cmd==='get_local_state')return {snapshot:snapshot(),history:signed?history:[],events:[]};
+    if(cmd==='get_snapshot')return snapshot();
+    if(cmd==='login_with_chatgpt')return new Promise((resolve,reject)=>{
+      window.mockCancel=()=>reject('使用者取消授權');
+      window.mockLogin=()=>{signed=true;usage={five_hour:2,weekly:18,five_reset:isot(now+3600000),weekly_reset:isot(now+86400000),primary_confirmed:true,plan:'Plus',allowed:true,limit_reached:false,checked_at:isot(now)};resolve(snapshot());};
+    });
+    if(cmd==='refresh')return snapshot();
+    if(cmd==='sign_out'){signed=false;usage=null;return snapshot();}
+    if(cmd==='android_platform_status')return {exact_alarm:false,exact_alarm_supported:true,battery_exempt:false,background_restricted:true,power_save:false,last_alarm_received:'',last_backup_received:'',last_sampling_ms:0,next_alarm_ms:0,sampling_job_pending:false,backup_job_pending:false};
+    if(cmd==='android_open_system_settings')return null;
+    if(cmd.includes('is_permission_granted'))return true;
+    if(cmd.includes('listen'))return 1;
+    return null;
+   }
+ };
+})();
+"""
+try:
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch()
+        page=browser.new_page(viewport={"width":360,"height":780},user_agent="Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/134 Mobile Safari/537.36",has_touch=True)
+        errors=[]
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.add_init_script(mock)
+        page.goto(url)
+        expect(page.locator("#page-settings")).to_be_visible()
+        expect(page.locator("#login")).to_have_text("等待登入…")
+        expect(page.locator("#settings-account")).to_contain_text("系統瀏覽器")
+        expect(page.locator("#android-policy-status")).to_contain_text("精準鬧鐘：未允許")
+        assert "三星" not in page.locator("#page-settings").inner_text()
+        assert page.evaluate("mockCalls.filter(x=>x==='login_with_chatgpt').length")==1
+        page.evaluate("mockCancel()")
+        expect(page.locator("#login")).to_have_text("重新登入")
+        expect(page.locator("#settings-account")).to_contain_text("登入未完成")
+        page.reload()
+        expect(page.locator("#page-settings")).to_be_visible()
+        expect(page.locator("#login")).to_have_text("登入 ChatGPT")
+        assert page.evaluate("mockCalls.filter(x=>x==='login_with_chatgpt').length")==0
+        page.locator("#login").click()
+        expect(page.locator("#login")).to_have_text("等待登入…")
+        page.evaluate("mockLogin()")
+        expect(page.locator("#page-status")).to_be_visible()
+        expect(page.locator("#reset-action")).to_be_visible()
+        expect(page.locator("#primary-chart canvas").first).to_be_visible()
+        page.locator("#reset-action").click()
+        expect(page.locator("#reset-dialog")).to_be_visible()
+        assert page.evaluate("window.codexCreditsBack()") is True
+        expect(page.locator("#reset-dialog")).not_to_be_visible()
+        expect(page.locator("#page-status")).to_be_visible()
+        assert not page.evaluate("mockCalls.includes('banked_reset') || mockCalls.includes('toggle_banked_armed')")
+        page.locator('[data-tab="schedule"]').click()
+        page.locator("#weekly-edit").click()
+        expect(page.locator("#rule-dialog")).to_be_visible()
+        assert page.evaluate("window.codexCreditsBack()") is True
+        expect(page.locator("#rule-dialog")).not_to_be_visible()
+        assert page.evaluate("window.codexCreditsBack()") is True
+        expect(page.locator("#page-status")).to_be_visible()
+        assert page.evaluate("window.codexCreditsBack()") is False
+        page.locator('[data-tab="settings"]').click()
+        expect(page.locator("#settings-account")).to_contain_text("已登入")
+        page.once("dialog", lambda d: d.accept())
+        page.locator("#logout").click()
+        expect(page.locator("#login")).to_have_text("登入 ChatGPT")
+        assert page.evaluate("mockCalls.filter(x=>x==='login_with_chatgpt').length")==1
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+        assert not errors,errors
+        browser.close()
+finally:
+    server.shutdown()
+print("Android-sized browser: first login, cancellation, retry, back navigation, logout and chart render passed")

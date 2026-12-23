@@ -1,7 +1,7 @@
 name: Android Release compilation
 on:
   push:
-    branches: [main, android-parity]
+    branches: [android-parity]
     paths:
       - 'src/**'
       - 'src-tauri/**'

@@ -70,7 +70,12 @@ jobs:
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           npm run tauri -- android build --apk --target aarch64 --config src-tauri/tauri.android.conf.json
-      - name: Verify release APK and publish artifact
+      - name: Test Android-sized UI with mocked native login and Back
+        run: |
+          python3 -m pip install --quiet playwright==1.51.0
+          python3 -m playwright install --with-deps --only-shell chromium
+          python3 tests/android-ui-test.py
+      - name: Verify signed release APK
         run: |
           set -euo pipefail
           APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)
@@ -78,17 +83,19 @@ jobs:
           python3 mobile/android/check_dex_jni.py "$APK"
           AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
           SIGNER="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-          "$AAPT" dump badging "$APK" | grep -F "package: name='com.christorng.androidcodextools'" | grep -F "versionCode='2000032'"
+          "$AAPT" dump badging "$APK" | grep -F "package: name='com.christorng.androidcodextools'" | grep -F "versionCode='2000033'"
           "$AAPT" dump badging "$APK" | grep -F "application-label:'Codex Credits'"
           "$SIGNER" verify --print-certs "$APK" |
             grep -qi 'Signer #1 certificate SHA-256 digest: 177f5e3fed59854e4203dafe13490a75c2438b37731ff0e7af7acbfe45a8e679'
           mkdir -p signed
-          cp "$APK" signed/CodexCredits-Android-v2.0.32-arm64.apk
+          cp "$APK" signed/CodexCredits-Android-v2.0.33-arm64.apk
           stat -c '%n %s bytes' signed/*.apk
           sha256sum signed/*.apk | tee signed/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
+        # Release builds already have a verified GitHub Release asset.
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[publish-release]')) }}
         with:
-          name: CodexCredits-Android-v2.0.32-Signed-Release
+          name: CodexCredits-Android-v2.0.33-Signed-Release
           path: signed/
           retention-days: 1
           if-no-files-found: error

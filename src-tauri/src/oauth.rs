@@ -9,6 +9,7 @@ const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTH_URL: &str = "https://auth.openai.com/oauth/authorize";
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const SCOPE: &str = "openid profile email offline_access api.connectors.read api.connectors.invoke";
+const LOGIN_CANCELLED: &str = "使用者取消授權或 OAuth 伺服器拒絕登入";
 
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Session {
@@ -69,10 +70,10 @@ fn parse_callback(request:&str,expected:&str)->Result<Option<String>,String>{
         match k.as_ref(){"code"=>code=Some(v.into_owned()),"state"=>state=Some(v.into_owned()),
             "error"=>error=Some(v.into_owned()),_=>{}}
     }
-    if error.is_some(){return Err("使用者取消授權或 OAuth 伺服器拒絕登入".into());}
     let matches=state.as_deref().is_some_and(|v|
         v==expected || v==format!("{expected}.onboarding_entrypoint=life_sciences"));
     if !matches{return Err("OAuth state 驗證失敗".into());}
+    if error.is_some(){return Err(LOGIN_CANCELLED.into());}
     code.filter(|v|!v.is_empty()).map(Some).ok_or("授權碼不存在".into())
 }
 async fn callback(listener:TcpListener,state:&str)->Result<String,String>{
@@ -95,12 +96,15 @@ async fn callback(listener:TcpListener,state:&str)->Result<String,String>{
         if !matches!(received,Ok(Ok(()))){continue;}
         let result=parse_callback(&String::from_utf8_lossy(&bytes),state);
         let ok=matches!(result,Ok(Some(_)));
-        let body=if ok{"<h2>授權碼已收到</h2>可以返回 CodexCredits。"}
+        let cancelled=matches!(&result,Err(e) if e==LOGIN_CANCELLED);
+        let body=if ok{"<h2>授權碼已收到</h2>請返回 Codex Credits，App 將完成登入。"}
+                 else if cancelled{"<h2>登入已取消</h2>請返回 Codex Credits，必要時重新登入。"}
                  else{"<h2>無效的登入回呼</h2>"};
         let status=if ok{"200 OK"}else{"400 Bad Request"};
         let html=format!("<!doctype html><html lang='zh-Hant'><meta charset='utf-8'>{body}</html>");
         let reply=format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{html}",html.len());
         let _=stream.write_all(reply.as_bytes()).await;let _=stream.shutdown().await;
+        if cancelled{return Err(LOGIN_CANCELLED.into());}
         if let Ok(Some(code))=result{return Ok(code);}
     }
 }
@@ -215,6 +219,11 @@ pub async fn valid_access()->Result<Access,String>{
     use super::*;
     #[test]fn challenge_valid(){let(v,c,s)=pkce();assert_eq!(c,URL_SAFE_NO_PAD.encode(Sha256::digest(v.as_bytes())));assert_eq!(s.len(),32);}
     #[test]fn callback_state_enforced(){let request="GET /auth/callback?code=abc&state=good HTTP/1.1\r\n\r\n";assert_eq!(parse_callback(request,"good").unwrap(),Some("abc".into()));assert!(parse_callback(request,"bad").is_err());}
+    #[test]fn callback_cancel_requires_matching_state(){
+        let req="GET /auth/callback?error=access_denied&state=good HTTP/1.1\r\n\r\n";
+        assert_eq!(parse_callback(req,"good").unwrap_err(),LOGIN_CANCELLED);
+        assert_ne!(parse_callback(req,"bad").unwrap_err(),LOGIN_CANCELLED);
+    }
     #[test]fn auth_url_has_offline_access(){let u=login_url("http://127.0.0.1:1000/auth/callback","x","s").unwrap();assert!(u.as_str().contains("offline_access"));}
     #[test]fn id_token_claim(){let p=serde_json::json!({"https://api.openai.com/auth":{"chatgpt_account_id":"abc"}});let jwt=format!("header.{}.sig",URL_SAFE_NO_PAD.encode(p.to_string()));assert_eq!(account_from_id_token(&jwt).unwrap(),"abc");}
 }

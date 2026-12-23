@@ -84,7 +84,7 @@ if(androidRuntime){
   policy.innerHTML='<h2>Android 背景排程</h2><p id="android-policy-status" role="status">正在確認系統設定…</p>'+
    '<div class="button-row"><button id="android-exact" hidden>精準鬧鐘</button><button id="android-battery" hidden>電池最佳化</button></div>'+
    '<div class="button-row"><button id="android-app">應用程式設定</button><button id="android-recheck">重新檢查</button></div>'+
-   '<p class="note">若需準時排程，請允許精準鬧鐘及背景執行。各廠牌選項不同；三星另請確認未列入睡眠／深度睡眠應用程式，其他廠牌也可能有自動啟動或背景限制。強制停止後須重新開啟 App。設定不代表系統一定會準時喚醒。</p>';
+   '<p class="note">若需準時排程，請允許精準鬧鐘及背景執行。這裡使用 Android 標準系統 API 與設定頁。部分裝置另有背景限制或自動啟動設定，請依裝置提供的選項允許。強制停止後須重新開啟 App。設定不代表系統一定會準時喚醒。</p>';
   document.querySelector("#page-settings")?.append(policy);
   checkAlarmPolicy=async()=>{
     try{
@@ -134,6 +134,10 @@ let notificationPermissionError="";
 let toastTimer:ReturnType<typeof setTimeout>|undefined;
 let lastDisplayedError="";
 let loginInProgress=false;
+let loginFailure="";
+const firstLoginKey="codexcredits-login-intro-v1";
+function markLoginIntroduced(){try{localStorage.setItem(firstLoginKey,"1");}catch{/* storage unavailable */}}
+function loginIntroduced(){try{return localStorage.getItem(firstLoginKey)==="1";}catch{return false;}}
 let lastForegroundRefresh=0;
 let refreshing=false;
 let editing:"weekly"|"today"|"tomorrow"="weekly";
@@ -203,6 +207,15 @@ function showPage(name:string){
 for(const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".tab"))){
  btn.onclick=()=>showPage(btn.dataset.tab??(btn.dataset.group==="planning"?"schedule":"status"));
 }
+// Android native Back delegates to this handler before any activity navigation.
+Object.assign(window,{codexCreditsBack:():boolean=>{
+ const dialogs=Array.from(document.querySelectorAll<HTMLDialogElement>("dialog[open]"));
+ const current=dialogs.at(-1);
+ if(current){current.close();return true;}
+ const home=snapshot?.signed_in?"status":"settings";
+ if(page!==home){showPage(home);return true;}
+ return false;
+}});
 wideLayout.addEventListener("change",()=>showPage(page));
 showPage(page);
 function applyTheme(value:string){
@@ -277,7 +290,7 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
     valueFormatter:(v:unknown)=>typeof v==="number"?Math.round(v)+"% 剩餘":String(v)},
   series:[
    {name:"理想剩餘",type:"line",data:ideal,showSymbol:false,silent:true,lineStyle:{color,type:"dashed",width:1.5,opacity:.8},areaStyle:{color,opacity:.08}},
-   {name:"實際剩餘",type:"line",data:valid?actual:[],showSymbol:true,symbolSize:3,connectNulls:false,lineStyle:{width:2.4,color},itemStyle:{color},areaStyle:{color,opacity:.18},
+   {name:"實際剩餘",type:"line",data:valid?actual:[],showSymbol:false,connectNulls:false,lineStyle:{width:2.4,color},itemStyle:{color},areaStyle:{color,opacity:.18},
     markLine:valid?{symbol:["none","none"],silent:true,label:{show:false},
       lineStyle:{color:p.grid,width:1,type:"solid"},
       data:[{xAxis:start},{xAxis:until},...ticks.map(t=>({xAxis:t})),...creditMarker,...(inWindow?[{xAxis:now,lineStyle:{color:p.text,type:"dashed",width:1}}]:[])]}:undefined}
@@ -348,12 +361,12 @@ function paintHistory(id:string,offset:number){
     tooltip:{show:false}
    })),
    ...weeklyIdeal(),
-   {name:"5 小時",type:"line",data:lines.active,showSymbol:true,symbolSize:3,connectNulls:false,
+   {name:"5 小時",type:"line",data:lines.active,showSymbol:false,connectNulls:false,
     lineStyle:{color:palette[0][1],width:2},itemStyle:{color:palette[0][1]},
     markLine:markData.length?{symbol:["none","none"],silent:true,label:{show:false},data:markData}:undefined},
-   {name:"未確認",type:"line",data:lines.idle,showSymbol:true,symbolSize:3,connectNulls:false,
+   {name:"未確認",type:"line",data:lines.idle,showSymbol:false,connectNulls:false,
     lineStyle:{color:palette[2][1],width:1.6},itemStyle:{color:palette[2][1]}},
-   {name:"週用量",type:"line",data:lines.weekly,showSymbol:true,symbolSize:3,connectNulls:false,
+   {name:"週用量",type:"line",data:lines.weekly,showSymbol:false,connectNulls:false,
     lineStyle:{color:palette[1][1],width:2},itemStyle:{color:palette[1][1]},
     markLine:globalMark?{symbol:["none","none"],silent:true,label:{show:false},data:[globalMark]}:undefined}
   ]
@@ -374,7 +387,8 @@ let requestedLoginPage=false;
 function render(){
  if(!snapshot)return;
  const s=snapshot,u=s.usage,mode=s.settings.mode;
- const authInvalid=!!s.error&&/401|重新登入|登入逾期|憑證已失效/i.test(s.error);
+ const authInvalid=!!s.error&&/401|重新登入|登入逾期|憑證已失效|sign in again|credentials are incomplete/i.test(s.error);
+ if(s.signed_in)markLoginIntroduced();
  if(!s.signed_in||authInvalid){if(!requestedLoginPage){requestedLoginPage=true;showPage("settings");}}else{requestedLoginPage=false;}
  const updating=refreshing||!!s.refresh_in_progress;
  const account=$("account");
@@ -432,7 +446,13 @@ function render(){
      ...over.rules.filter(r=>r.enabled).map(r=>ruleLabel(r,false))]
       .filter(Boolean).join("\n")||"覆寫：當天不觸發":"使用每週預設";
  }
- $("settings-account").textContent=s.signed_in?(authInvalid?"登入已失效，請重新登入":"已登入 · "+(u?.plan??"—")+(u?.checked_at?"\n上次採樣 "+fdate(u.checked_at):"")):"尚未登入";
+ $("settings-account").textContent=loginInProgress?"請在系統瀏覽器完成 ChatGPT 登入與授權，再返回此 App（最長 5 分鐘）。":
+   loginFailure?"登入未完成："+loginFailure+"\n可按「重新登入」再試一次。":
+   s.signed_in?(authInvalid?"登入已失效，請重新登入":"已登入 · "+(u?.plan??"—")+(u?.checked_at?"\n上次採樣 "+fdate(u.checked_at):"")):"尚未登入 · 使用 ChatGPT 帳號授權後即可取得用量。";
+ ($("login") as HTMLButtonElement).disabled=loginInProgress;
+ $("login").textContent=loginInProgress?"等待登入…":(authInvalid||loginFailure)?"重新登入":s.signed_in?"重新登入":"登入 ChatGPT";
+ ($("logout") as HTMLButtonElement).hidden=!s.signed_in;
+ ($("logout") as HTMLButtonElement).disabled=loginInProgress;
  ($("sample") as HTMLSelectElement).value=String(s.settings.sampling_minutes);
  ($("theme") as HTMLSelectElement).value=s.settings.theme;
  ($("native-toggle") as HTMLInputElement).checked=s.settings.native_notify_enabled;
@@ -519,7 +539,7 @@ async function refreshIfStale(){
  lastForegroundRefresh=now;
  await refresh();
 }
-const foregroundUpdate=()=>{if(!document.hidden)void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});};
+const foregroundUpdate=()=>{if(!document.hidden){if($("page-settings").classList.contains("visible"))void checkAlarmPolicy();void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});}};
 document.addEventListener("visibilitychange",foregroundUpdate);
 window.addEventListener("focus",foregroundUpdate);
 $("top-refresh").onclick=refresh;$("check").onclick=refresh;
@@ -614,14 +634,20 @@ $("native-permission").onclick=async()=>{
 };
 
 $("sample").onchange=()=>{void settingsPatch({sampling_minutes:Number(($("sample") as HTMLSelectElement).value)});};
-$("login").onclick=async()=>{
- const b=$("login") as HTMLButtonElement;b.disabled=true;loginInProgress=true;toast("請在瀏覽器完成登入（5 分鐘內）");
- try{snapshot=await call<Snapshot>("login_with_chatgpt");render();if(await refresh()){showPage("status");toast("登入成功");}}
- catch(e){toast("登入失敗："+String(e));}
- finally{b.disabled=false;loginInProgress=false;}
-};
+async function startLogin(){
+ if(loginInProgress)return;
+ markLoginIntroduced();loginInProgress=true;loginFailure="";showPage("settings");render();
+ try{
+  snapshot=await call<Snapshot>("login_with_chatgpt");
+  loginInProgress=false;render();showPage("status");
+  // A successful authorization is independent of the next quota fetch.
+  if(await refresh())toast("登入成功");
+ }catch(e){loginFailure=String(e);showPage("settings");toast("登入未完成："+loginFailure);}
+ finally{loginInProgress=false;render();}
+}
+$("login").onclick=()=>void startLogin();
 $("logout").onclick=async()=>{if(!confirm("登出 ChatGPT 並關閉自動排程？"))return;
- try{await call("sign_out");await load();toast("已登出；排程已關閉");}
+ try{markLoginIntroduced();loginFailure="";await call("sign_out");await load();showPage("settings");toast("已登出；排程已關閉");}
  catch(e){toast(String(e));}
 };
 $("ntfy-new").onclick=async()=>{
@@ -873,6 +899,12 @@ async function initialize(){
  catch(e){toast("讀取本機資料失敗："+String(e));}
  requestAnimationFrame(()=>{resizeVisibleCharts();draw();});
  await refreshNotificationPermission();
+ // Clean installations begin the browser authorization once; cancellation,
+ // logout, expiry and subsequent launches never open a browser in a loop.
+ if(snapshot&&!snapshot.signed_in&&!snapshot.usage&&!samples.length&&!events.some(e=>e.kind==="login"||e.kind==="logout")&&!loginIntroduced()){
+  markLoginIntroduced();
+  void startLogin();
+ }else if(snapshot)markLoginIntroduced();
 }
 void initialize();
 // Refresh the local expiry countdown even when quota polling is idle.

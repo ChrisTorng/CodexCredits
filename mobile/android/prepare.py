@@ -25,7 +25,7 @@ for name in names:
     text=source.read_text(encoding="utf-8")
     text=text.replace("Codex Tools","Codex Credits").replace(
         "Codex-Tools/0.1 (+https://github.com/ChrisTorng/android-codex-tools)",
-        "CodexCredits/2.0.32 (+https://github.com/ChrisTorng/CodexCredits)")
+        "CodexCredits/2.0.33 (+https://github.com/ChrisTorng/CodexCredits)")
     if name=="Scheduler":
         # Add the Banked Reset monitor hook to the staged copy.
         marker="            e.apply();\n            UsageHistory.recordSnapshot(c,snapshot(c));"
@@ -42,13 +42,42 @@ activity=next(project.rglob("MainActivity.kt"),None)
 if activity is None:raise SystemExit("Missing generated MainActivity.kt")
 original=activity.read_text()
 prefix=original.split("class MainActivity",1)[0]
-for line in ("import android.os.Bundle", "import android.view.View",
+for line in ("import android.os.Bundle", "import android.view.View", "import android.webkit.WebView",
+             "import androidx.activity.OnBackPressedCallback",
              "import androidx.core.view.ViewCompat", "import androidx.core.view.WindowCompat",
              "import androidx.core.view.WindowInsetsCompat"):
     if line not in prefix:
         prefix+="\n"+line+"\n"
 activity.write_text(prefix+"""
 class MainActivity : TauriActivity() {
+    override val handleBackNavigation: Boolean = false
+
+    override fun onWebViewCreate(webView: WebView) {
+        super.onWebViewCreate(webView)
+        val callback = object : OnBackPressedCallback(true) {
+            private var pending = false
+            override fun handleOnBackPressed() {
+                if (pending) return
+                pending = true
+                // The SPA has dialogs and tabs, not a browser URL back stack.
+                webView.evaluateJavascript(
+                    "typeof window.codexCreditsBack === 'function' && window.codexCreditsBack()"
+                ) { handled ->
+                    pending = false
+                    if (handled != "true" && !isFinishing && !isDestroyed) {
+                        if (webView.canGoBack()) webView.goBack()
+                        else {
+                            isEnabled = false
+                            try { onBackPressedDispatcher.onBackPressed() }
+                            finally { isEnabled = true }
+                        }
+                    }
+                }
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, callback)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Apply safe insets to the native WebView container on every API level.
