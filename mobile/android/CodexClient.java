@@ -164,11 +164,13 @@ final class CodexClient {
                 .build();
         JSONObject root=new JSONObject(executeText(request));
         JSONObject rate=root.optJSONObject("rate_limit");
-        return new Quota(root.optString("plan_type","unknown"),
+        Quota observed=new Quota(root.optString("plan_type","unknown"),
                 rate==null||rate.optBoolean("allowed",true),
                 rate!=null&&rate.optBoolean("limit_reached",false),
                 window(rate==null?null:rate.optJSONObject("primary_window")),
                 window(rate==null?null:rate.optJSONObject("secondary_window")));
+        DeviceSync.resolveFive(context,observed);
+        return observed;
     }
 
     ResetCredits getResetCredits() throws Exception {
@@ -192,11 +194,25 @@ final class CodexClient {
                         o.optString("expires_at","")));
             }
         }
-        available.sort(java.util.Comparator.comparing(ResetCredit::expiry));
-        return new ResetCredits(count,available);
+        available.sort(java.util.Comparator.comparing(ResetCredit::expiry).thenComparing(c->c.id));
+        ResetCredits result=new ResetCredits(count,available);
+        DeviceSync.resolveBanked(context,result);
+        return result;
     }
 
-    ResetResult consumeResetCredit(String creditId) throws Exception {
+    ResetResult consumeResetCredit(String creditId,boolean manual,boolean allowPartial) throws Exception {
+        DeviceSync.Action action=null;
+        if(DeviceSync.enabled(context)){
+            Quota fresh=getQuota();
+            if(!Scheduler.resetEligible(fresh)||(!allowPartial&&!Scheduler.quotaExhausted(fresh)))
+                throw new IllegalStateException("重置資格已變更");
+            boolean available=false;
+            for(ResetCredit credit:getResetCredits().available)if(credit.active()&&credit.id.equals(creditId))available=true;
+            if(!available)throw new IllegalStateException("指定的預存重置已不可用；不使用其他重置");
+            action=DeviceSync.begin(context,"banked",manual,new JSONObject().put("credit_id",creditId)
+                .put("requested_at",System.currentTimeMillis()/1000));
+        }
+        try{
         JSONObject payload=new JSONObject();
         payload.put("redeem_request_id",java.util.UUID.randomUUID().toString());
         if(creditId!=null&&!creditId.isEmpty())payload.put("credit_id",creditId);
@@ -206,7 +222,10 @@ final class CodexClient {
                 .post(body)
                 .build();
         JSONObject root=new JSONObject(executeText(request));
-        return new ResetResult(root.optString("code","unknown"),root.optInt("windows_reset",0));
+        ResetResult result=new ResetResult(root.optString("code","unknown"),root.optInt("windows_reset",0));
+        DeviceSync.finish(context,action,result.windowsReset>0?"confirmed":"uncertain");
+        return result;
+        }catch(Exception e){DeviceSync.finish(context,action,"uncertain");throw e;}
     }
 
     void sendNtfy(String topicUrl,String title,String message) throws Exception {
@@ -233,7 +252,22 @@ final class CodexClient {
         executeText(request);
     }
 
-    int triggerMinimal() throws Exception {
+    int triggerMinimal() throws Exception {return triggerMinimal(false);}
+    int triggerMinimal(boolean manual) throws Exception {
+        DeviceSync.Action action=null;
+        if(DeviceSync.enabled(context)){
+            Quota fresh=getQuota();
+            Scheduler.storeQuota(context,fresh,false);
+            Scheduler.Snapshot observed=Scheduler.snapshot(context);
+            long now=System.currentTimeMillis()/1000;
+            if(!fresh.allowed||(fresh.secondary!=null&&fresh.secondary.usedPercent>=100)
+                ||(observed.primaryConfirmed&&observed.primaryResetMs/1000>now))
+                throw new IllegalStateException("官方用量視窗尚未重置");
+            action=DeviceSync.begin(context,"five",manual,new JSONObject().put("requested_at",now)
+                 .put("expected_reset",now+5*3600).put("prior_reset",fresh.primary==null?0:fresh.primary.resetAt)
+                 .put("scheduler",Scheduler.syncScheduler(context)));
+        }
+        try{
         JSONObject root=new JSONObject();
         root.put("model","gpt-5.6-luna").put("store",false).put("stream",true).put("instructions","Reply .");
         JSONObject txt=new JSONObject().put("type","input_text").put("text",".");
@@ -269,12 +303,14 @@ final class CodexClient {
                 }catch(org.json.JSONException ignored){}
             }
             if(!finished)throw new IllegalStateException("Codex SSE did not finish with response.completed");
+            DeviceSync.finish(context,action,"uncertain");
             return status;
         }
+        }catch(Exception e){DeviceSync.finish(context,action,"uncertain");throw e;}
     }
 
     boolean signedIn(){ return store.get("refresh_token")!=null && store.get("account_id")!=null; }
-    void signOut(){store.clear();}
+    void signOut(){DeviceSync.accountChanged(context,"");store.clear();}
 
     private Request.Builder authHeaders(Request.Builder b) throws Exception {
         return b.header("Authorization","Bearer "+validAccessToken())
@@ -289,7 +325,7 @@ final class CodexClient {
         if(id!=null){
             store.put("id_token",id);
             String account=extractAccountId(id);
-            if(account!=null)store.put("account_id",account);
+            if(account!=null){DeviceSync.accountChanged(context,account);store.put("account_id",account);}
         }
         store.put("expires_at_ms",Long.toString(System.currentTimeMillis()+j.optLong("expires_in",3600)*1000L));
         if(store.get("account_id")==null)throw new IllegalStateException("ChatGPT account id not found in token");

@@ -28,6 +28,13 @@ public final class ScheduleDeliveryTest {
         require(ScheduleDelivery.nextChain(a+4*60_000L,a,0,0,retry,grace)==retry,"foreground refresh must not bypass retry");
         require(ScheduleDelivery.nextChain(a+4*60_000L,a,expected,a+6*60_000L,retry,grace)==a+6*60_000L,"GET-only verify before next trigger");
         require(ScheduleDelivery.nextChain(a+6*60_000L,a,expected,0,0,grace)==expected+grace,"confirmed window controls next alarm");
-        System.out.println("19 scheduler delivery and delayed-confirmation checks passed");
+        require(ScheduleDelivery.desktopGrace(true,true,a,0),"desktop gets one grace period");
+        require(!ScheduleDelivery.desktopGrace(true,true,a,a),"same fallback alarm must not defer twice");
+        require(!ScheduleDelivery.desktopGrace(true,false,a,0),"offline local schedule runs");
+        require(!ScheduleDelivery.desktopGrace(false,true,a,0),"disabled sync never delays");
+        require(ScheduleDelivery.samplingInterval(true,true,10)==15,"desktop leader reduces mobile wakeups even when armed");
+        require(ScheduleDelivery.samplingInterval(false,true,10)==2,"offline armed fallback");
+        require(ScheduleDelivery.samplingInterval(false,false,30)==30,"normal configured sample");
+        System.out.println("26 scheduler delivery and delayed-confirmation checks passed");
     }
 }

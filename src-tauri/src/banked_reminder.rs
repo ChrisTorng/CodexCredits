@@ -6,7 +6,7 @@ pub fn nearest(credits:&Credits,now:i64)->Option<(&Credit,i64)>{
  credits.available.iter().filter_map(|c|{
   let expiry=DateTime::parse_from_rfc3339(&c.expires_at).ok()?.timestamp();
   if expiry>now {Some((c,expiry-now))}else{None}
- }).min_by_key(|(_,remaining)|*remaining)
+ }).min_by(|(a,ar),(b,br)|ar.cmp(br).then_with(||a.id.cmp(&b.id)))
 }
 pub fn stage(remaining:i64)->Option<(u8,&'static str)>{
  if remaining<=0||remaining>7*DAY {None}
@@ -25,6 +25,14 @@ mod tests{
   }
   assert_eq!(stage(0),None);
   assert_eq!(stage(8*DAY),None);
+ }
+ #[test]fn same_expiry_uses_stable_credit_id(){
+  let credits=Credits{count:2,available:vec![
+   Credit{id:"z".into(),title:"".into(),description:"".into(),expires_at:"2026-11-02T00:00:00Z".into()},
+   Credit{id:"a".into(),title:"".into(),description:"".into(),expires_at:"2026-11-02T00:00:00Z".into()}
+  ]};
+  let now=DateTime::parse_from_rfc3339("2026-10-30T00:00:00Z").unwrap().timestamp();
+  assert_eq!(nearest(&credits,now).unwrap().0.id,"a");
  }
  #[test]fn nearer_expiry_is_selected_not_api_order(){
   let credits=Credits{count:2,available:vec![

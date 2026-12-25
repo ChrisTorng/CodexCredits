@@ -25,6 +25,8 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Locale;
+import org.json.JSONObject;
+import org.json.JSONArray;
 
 final class Scheduler {
     static final String PREFS="app";
@@ -338,13 +340,13 @@ final class Scheduler {
         prefs(c).edit().remove(KEY_BANKED_ARMED).remove(KEY_BANKED_ARMED_ID).commit();
     }
 
-    private static boolean quotaExhausted(CodexClient.Quota q){
+    static boolean quotaExhausted(CodexClient.Quota q){
         return q.limitReached ||
                 (q.primary!=null&&q.primary.usedPercent>=99.999) ||
                 (q.secondary!=null&&q.secondary.usedPercent>=99.999);
     }
 
-    private static boolean resetEligible(CodexClient.Quota q){
+    static boolean resetEligible(CodexClient.Quota q){
         boolean coversFive=!q.plan.toLowerCase(Locale.ROOT).startsWith("pro");
         return (coversFive && q.primary!=null && q.primary.usedPercent>20. && q.primary.usedPercent<=100.) ||
                 (q.secondary!=null && q.secondary.usedPercent>20. && q.secondary.usedPercent<=100.);
@@ -391,6 +393,7 @@ final class Scheduler {
             if(logEvent)record(c,quotaHistorySummary(q));
             ensureQuotaSampling(c);
             reconcileAfterQuota(c,q);
+            DeviceSync.afterSample(c);
         }catch(Exception e){
             if(logEvent)record(c,"更新用量失敗: "+safe(e));
         }
@@ -404,6 +407,11 @@ final class Scheduler {
         try{
             CodexClient.ResetCredits credits=cli.getResetCredits();
             CodexClient.ResetCredit first=credits.first();
+            JSONArray portableCredits=new JSONArray();
+            for(CodexClient.ResetCredit item:credits.available)portableCredits.put(new JSONObject()
+                .put("id",item.id).put("title",item.title).put("description",item.description).put("expires_at",item.expiresAt));
+            p.edit().putString("sync_credits_json",new JSONObject().put("count",credits.availableCount)
+                .put("available",portableCredits).toString()).apply();
             SharedPreferences.Editor e=p.edit()
                     .putInt(KEY_RESET_AVAILABLE,credits.availableCount)
                     .putLong(KEY_RESET_LAST_CHECK,now)
@@ -504,7 +512,7 @@ final class Scheduler {
                     return false;
                 }
 
-                CodexClient.ResetResult result=cli.consumeResetCredit(credit.id);
+                CodexClient.ResetResult result=cli.consumeResetCredit(credit.id,!automatic,allowPartial);
                 if(result.windowsReset<=0){
                     refreshResetCredits(c,cli,true);
                     record(c,"Reset 未套用：伺服器沒有刷新任何用量視窗");
@@ -542,7 +550,7 @@ final class Scheduler {
     static void manualTrigger(Context c){
         try{
             CodexClient cli=new CodexClient(c);
-            cli.triggerMinimal();
+            cli.triggerMinimal(true);
             Thread.sleep(2_000L);
             CodexClient.Quota q=cli.getQuota();
             storeQuota(c,q,true);
@@ -565,11 +573,26 @@ final class Scheduler {
             if(Math.abs(next(c)-expectedWhen)>2_000L||!ALARM_RUNNING.compareAndSet(false,true))return;
         }
         try{
+            // A physical scheduled wake is retained on both devices. If desktop
+            // is alive, give it one brief head start, then read official usage.
+            // Cloudflare failure never blocks a locally eligible scheduled action.
+            if(DeviceSync.enabled(c)){
+                boolean lead=DeviceSync.beforeBackground(c);
+                long grace=prefs(c).getLong("sync_grace_alarm",0);
+                if(ScheduleDelivery.desktopGrace(true,!lead,expectedWhen,grace)){
+                    long retry=System.currentTimeMillis()+90_000L;
+                    prefs(c).edit().putLong("sync_grace_alarm",retry).commit();
+                    scheduleEvent(c,retry,"等候電腦先執行",
+                        prefs(c).getString(KEY_NEXT_KIND,EVENT_AUTO),prefs(c).getInt(KEY_NEXT_AUTO_COUNT,0));
+                    return;
+                }
+                prefs(c).edit().remove("sync_grace_alarm").apply();
+            }
             UsageHistory.addEvent(c,"scheduler","已收到排程：原定 "+formatTime(expectedWhen),source);
             // A delayed anchor must respect the user's missed-anchor policy.
             if(handleLateAnchor(c,System.currentTimeMillis()))return;
             runScheduledEvent(c);
-        }finally{ALARM_RUNNING.set(false);}
+        }finally{ALARM_RUNNING.set(false);if(!DeviceSync.follower(c))DeviceSync.afterSample(c);}
     }
 
     private static void runScheduledEvent(Context c){
@@ -1561,7 +1584,7 @@ final class Scheduler {
         return !q.allowed || (q.secondary!=null&&q.secondary.usedPercent>=100.0);
     }
 
-    private static synchronized void storeQuota(Context c,CodexClient.Quota q,boolean confirmBecauseTriggered){
+    static synchronized void storeQuota(Context c,CodexClient.Quota q,boolean confirmBecauseTriggered){
         SharedPreferences p=prefs(c);
         long now=System.currentTimeMillis();
         long previousCheck=p.getLong(KEY_LAST_CHECK,0);
@@ -1636,12 +1659,160 @@ final class Scheduler {
         }
     }
 
+    private static Object seconds(SharedPreferences p,String key){
+        long v=p.getLong(key,0);return v>0?v/1000:JSONObject.NULL;
+    }
+    private static Object nullable(String s){return s==null||s.isEmpty()?JSONObject.NULL:s;}
+    private static JSONArray portableRules(java.util.List<ScheduleConfig.Rule> rules)throws Exception{
+        JSONArray a=new JSONArray();
+        for(ScheduleConfig.Rule r:rules){
+            JSONArray days=new JSONArray();for(boolean day:r.days)days.put(day);
+            a.put(new JSONObject().put("id",r.id).put("enabled",r.enabled).put("days",days)
+                .put("hour",r.hour).put("minute",r.minute).put("auto_count",r.autoCount)
+                .put("start_kind",r.resume?"resume":"anchor"));
+        }return a;
+    }
+    static JSONObject syncScheduler(Context c)throws Exception{
+        SharedPreferences p=prefs(c);
+        JSONObject recovery=null,pending=null;
+        long anchor=p.getLong(KEY_RECOVERY_ANCHOR,0);
+        int recoveryCount=p.getInt(KEY_RECOVERY_COUNT,0);
+        if(anchor>0)recovery=new JSONObject().put("anchor_at",anchor/1000)
+            .put("at",p.getLong(KEY_RECOVERY_AT,0)/1000).put("auto_count",recoveryCount);
+        long expected=p.getLong(KEY_RESUME_VERIFY,0),at=p.getLong(KEY_RESUME_NEXT_AT,0);
+        String resume=p.getString(KEY_RESUME_PENDING_DAY,"");
+        int count=p.getInt(KEY_RESUME_COUNT,0);
+        boolean fromRecovery=false;
+        if(expected<=0){
+            resume="";expected=p.getLong(KEY_VERIFY_RESET,0);at=p.getLong(KEY_RECOVERY_AT,0);
+            count=recoveryCount;fromRecovery=expected>0;
+        }
+        if(expected<=0){
+            expected=p.getLong(KEY_CHAIN_VERIFY_RESET,0);at=p.getLong(KEY_CHAIN_VERIFY_AT,0);
+            count=Math.max(0,chainRemaining(c)-1);
+        }
+        if(expected<=0){
+            expected=p.getLong(KEY_AUTO_VERIFY,0);at=p.getLong(KEY_AUTO_VERIFY_AT,0);count=0;
+        }
+        if(expected>0)pending=new JSONObject().put("at",at/1000).put("expected_reset",expected/1000)
+            .put("auto_count",count).put("from_recovery",fromRecovery).put("resume_date",nullable(resume));
+        JSONObject overrides=new JSONObject(),old=new JSONObject(p.getString(ScheduleConfig.KEY_DAY_OVERRIDES,"{}"));
+        for(java.util.Iterator<String> it=old.keys();it.hasNext();){
+            String day=it.next();ScheduleConfig.DayOverride ov=ScheduleConfig.loadOverride(c,LocalDate.parse(day));
+            overrides.put(day,new JSONObject().put("enabled",ov.enabled).put("rules",portableRules(ov.rules))
+                .put("resume_auto_count",ov.resumeAutoCount==null?JSONObject.NULL:ov.resumeAutoCount));
+        }
+        JSONObject plan=new JSONObject().put("mode",MODE_AUTO.equals(mode(c))?"auto":mode(c))
+            .put("missed_anchor_policy",missedPolicy(c)).put("rules",portableRules(ScheduleConfig.loadWeekly(c)))
+            .put("overrides",overrides);
+        return new JSONObject().put("chain_count",chainRemaining(c)).put("chain_reset",seconds(p,KEY_CHAIN_RESET))
+            .put("chain_retry_at",seconds(p,KEY_CHAIN_RETRY_AT)).put("pending",pending==null?JSONObject.NULL:pending)
+            .put("recovery",recovery==null?JSONObject.NULL:recovery).put("recovery_done_anchor",0)
+            .put("resume_done_date",nullable(p.getString(KEY_RESUME_DONE_DAY,"")))
+            .put("resume_retry_at",seconds(p,KEY_RESUME_NEXT_AT)).put("plan",plan)
+            .put("armed_credit_id",isBankedResetArmed(c)?nullable(p.getString(KEY_BANKED_ARMED_ID,"")):JSONObject.NULL);
+    }
+    static JSONObject syncCredits(Context c)throws Exception{
+        String raw=prefs(c).getString("sync_credits_json","");
+        if(!raw.isEmpty())return new JSONObject(raw);
+        Snapshot s=snapshot(c);JSONArray a=new JSONArray();
+        if(!s.resetCreditId.isEmpty())a.put(new JSONObject().put("id",s.resetCreditId)
+            .put("title",s.resetTitle).put("description",s.resetDescription).put("expires_at",s.resetExpires));
+        return new JSONObject().put("count",s.resetAvailableCount).put("available",a);
+    }
+    static JSONObject syncSnapshot(Context c)throws Exception{
+        JSONObject usage=LegacyBridge.quotaJson(snapshot(c));
+        if(usage==null)return null;
+        return new JSONObject().put("usage",usage).put("credits",syncCredits(c)).put("scheduler",syncScheduler(c));
+    }
+    private static long millis(JSONObject obj,String key){return obj.optLong(key,0)*1000L;}
+    private static long isoMs(JSONObject obj,String key){
+        try{return Instant.parse(obj.getString(key)).toEpochMilli();}catch(Exception e){return 0;}
+    }
+    static void applySyncSnapshot(Context c,JSONObject shared,boolean takeover)throws Exception{
+        JSONObject u=shared.optJSONObject("usage"),credits=shared.optJSONObject("credits");
+        JSONObject state=shared.optJSONObject("scheduler");
+        SharedPreferences p=prefs(c);SharedPreferences.Editor ed=p.edit();
+        if(u!=null&&isoMs(u,"checked_at")>=p.getLong(KEY_LAST_CHECK,0)){
+            ed.putString(KEY_PLAN,u.optString("plan","")).putBoolean(KEY_ALLOWED,u.optBoolean("allowed",false))
+                .putBoolean(KEY_LIMIT_REACHED,u.optBoolean("limit_reached",false))
+                .putBoolean(KEY_PRIMARY_ACTIVE,!u.isNull("five_hour")).putBoolean(KEY_PRIMARY_CONFIRMED,u.optBoolean("primary_confirmed",false))
+                .putLong(KEY_PRIMARY_USED,Double.doubleToLongBits(u.optDouble("five_hour",0)))
+                .putLong(KEY_PRIMARY_RESET,isoMs(u,"five_reset")).putBoolean(KEY_SECONDARY_ACTIVE,!u.isNull("weekly"))
+                .putLong(KEY_SECONDARY_USED,Double.doubleToLongBits(u.optDouble("weekly",0)))
+                .putLong(KEY_SECONDARY_RESET,isoMs(u,"weekly_reset")).putLong(KEY_LAST_CHECK,isoMs(u,"checked_at"));
+        }
+        if(credits!=null){
+            JSONArray a=credits.getJSONArray("available");
+            JSONObject first=a.optJSONObject(0);
+            ed.putString("sync_credits_json",credits.toString()).putInt(KEY_RESET_AVAILABLE,credits.optInt("count"));
+            ed.putString(KEY_RESET_CREDIT_ID,first==null?"":first.optString("id"))
+              .putString(KEY_RESET_TITLE,first==null?"":first.optString("title"))
+              .putString(KEY_RESET_DESCRIPTION,first==null?"":first.optString("description"))
+              .putString(KEY_RESET_EXPIRES,first==null?"":first.optString("expires_at"));
+        }
+        if(state!=null){
+            JSONObject plan=state.optJSONObject("plan");
+            if(plan!=null){
+                String m=plan.getString("mode");
+                if(!"off".equals(m)&&!"auto".equals(m)&&!"custom".equals(m))throw new IllegalArgumentException("invalid sync mode");
+                ed.putString(KEY_MODE,"auto".equals(m)?MODE_AUTO:m);
+                ed.putString(KEY_MISSED_POLICY,plan.optString("missed_anchor_policy",POLICY_NEXT_SLOT));
+                ed.putString(ScheduleConfig.KEY_WEEKLY,LegacyBridge.convertRules(plan.getJSONArray("rules")).toString());
+                JSONObject overrides=plan.getJSONObject("overrides"), converted=new JSONObject();
+                for(java.util.Iterator<String> it=overrides.keys();it.hasNext();){String d=it.next();JSONObject o=overrides.getJSONObject(d);
+                    converted.put(d,new JSONObject().put("enabled",o.optBoolean("enabled"))
+                        .put("rules",LegacyBridge.convertRules(o.getJSONArray("rules")))
+                        .put("resumeAutoCount",o.opt("resume_auto_count")));}
+                ed.putString(ScheduleConfig.KEY_DAY_OVERRIDES,converted.toString());
+            }
+            ed.putInt(KEY_CHAIN_REMAINING,Math.max(0,state.optInt("chain_count",0)))
+                .putLong(KEY_CHAIN_RESET,millis(state,"chain_reset")).putLong(KEY_CHAIN_RETRY_AT,millis(state,"chain_retry_at"))
+                .putString(KEY_RESUME_DONE_DAY,state.isNull("resume_done_date")?"":state.optString("resume_done_date"))
+                .putLong(KEY_RESUME_NEXT_AT,millis(state,"resume_retry_at"));
+            if(state.has("armed_credit_id")){
+                boolean armed=!state.isNull("armed_credit_id");
+                // Never replace a locally armed exact credit with a different
+                // credit. Remote empty state also cannot revoke a local choice.
+                if(armed&&!isBankedResetArmed(c))
+                    ed.putBoolean(KEY_BANKED_ARMED,true).putString(KEY_BANKED_ARMED_ID,state.getString("armed_credit_id"));
+                if(!armed&&credits!=null&&isBankedResetArmed(c)){
+                    String local=p.getString(KEY_BANKED_ARMED_ID,"");
+                    JSONArray available=credits.getJSONArray("available");
+                    boolean exists=false;for(int i=0;i<available.length();i++)
+                        if(local.equals(available.getJSONObject(i).optString("id")))exists=true;
+                    if(!exists)ed.remove(KEY_BANKED_ARMED).remove(KEY_BANKED_ARMED_ID);
+                }
+            }
+            JSONObject rec=state.optJSONObject("recovery"),pen=state.optJSONObject("pending");
+            ed.putLong(KEY_RECOVERY_ANCHOR,rec==null?0:millis(rec,"anchor_at"))
+                .putLong(KEY_RECOVERY_AT,rec==null?0:millis(rec,"at")).putInt(KEY_RECOVERY_COUNT,rec==null?0:rec.optInt("auto_count"));
+            // Remove stale local schedule only after a newer authenticated snapshot.
+            ed.remove(KEY_AUTO_VERIFY).remove(KEY_CHAIN_VERIFY_RESET).remove(KEY_VERIFY_RESET).remove(KEY_RESUME_VERIFY);
+            if(pen!=null){
+                long expected=millis(pen,"expected_reset"),at=millis(pen,"at");
+                if(!pen.isNull("resume_date")){
+                    ed.putString(KEY_RESUME_PENDING_DAY,pen.getString("resume_date")).putInt(KEY_RESUME_COUNT,pen.optInt("auto_count"))
+                        .putLong(KEY_RESUME_VERIFY,expected).putLong(KEY_RESUME_NEXT_AT,at);
+                }else if(pen.optBoolean("from_recovery",false)){
+                    ed.putLong(KEY_VERIFY_RESET,expected).putLong(KEY_RECOVERY_AT,at);
+                }else if(MODE_AUTO.equals(p.getString(KEY_MODE,MODE_OFF))||plan!=null&&"auto".equals(plan.optString("mode"))){
+                    ed.putLong(KEY_AUTO_VERIFY,expected).putLong(KEY_AUTO_VERIFY_AT,at);
+                }else{
+                    ed.putLong(KEY_CHAIN_VERIFY_RESET,expected).putLong(KEY_CHAIN_VERIFY_AT,at)
+                        .putInt(KEY_CHAIN_REMAINING,pen.optInt("auto_count")+1);
+                }
+            }
+        }
+        if(!ed.commit())throw new IllegalStateException("同步快照儲存失敗");
+    }
+
     static void scheduleQuotaSampling(Context c){
         if(!new CodexClient(c).signedIn())return;
         JobScheduler js=(JobScheduler)c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         if(js==null)return;
         boolean armed=isBankedResetArmed(c);
-        long delay=(armed?2:samplingMinutes(c))*60_000L;
+        long delay=ScheduleDelivery.samplingInterval(DeviceSync.follower(c),armed,samplingMinutes(c))*60_000L;
         JobInfo job=new JobInfo.Builder(SAMPLE_JOB_ID,
                 new ComponentName(c,SamplingJobService.class))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
@@ -1657,12 +1828,27 @@ final class Scheduler {
         try{
             CodexClient cli=new CodexClient(c);
             if(!cli.signedIn())return;
+            boolean lead=DeviceSync.beforeBackground(c);
+            if(!lead){
+                Snapshot shared=snapshot(c);
+                // PC normally performs the armed reset. A due banked reset is
+                // checked on the phone as fallback rather than lost if the PC
+                // missed the operation. Always target the previously armed ID.
+                boolean due=isBankedResetArmed(c)&&(shared.limitReached||
+                    shared.primaryActive&&shared.primaryUsed>=99.999||
+                    shared.secondaryActive&&shared.secondaryUsed>=99.999);
+                long since=prefs(c).getLong("sync_banked_due_at",0);
+                if(!due){prefs(c).edit().remove("sync_banked_due_at").apply();return;}
+                if(since==0){prefs(c).edit().putLong("sync_banked_due_at",System.currentTimeMillis()).apply();return;}
+                if(System.currentTimeMillis()-since<90_000L)return;
+            }
             CodexClient.Quota q=cli.getQuota();
             storeQuota(c,q,false);
             refreshResetCredits(c,cli,false);
             if(maybeConsumeArmedBankedReset(c,q))q=cli.getQuota();
             UsageHistory.refreshGlobalResetStats(c,false);
             reconcileAfterQuota(c,q);
+            DeviceSync.afterSample(c);
         }catch(Exception e){
             record(c,"用量採樣失敗: "+safe(e));
         }

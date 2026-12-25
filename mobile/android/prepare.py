@@ -18,14 +18,14 @@ out=project/"src/main/java/com/christorng/androidcodextools"
 out.mkdir(parents=True,exist_ok=True)
 names=["AlarmReceiver","AlarmWorkService","AndroidNotifications","BackupJobService","BootReceiver",
        "CodexClient","SamplingJobService","ScheduleConfig","ScheduleDelivery","Scheduler",
-       "SecureStore","UsageHistory"]
+       "SecureStore","UsageHistory","DeviceSync"]
 for name in names:
     source=android_sources/(name+".java")
     # Apply the display name to the staged copy.
     text=source.read_text(encoding="utf-8")
     text=text.replace("Codex Tools","Codex Credits").replace(
         "Codex-Tools/0.1 (+https://github.com/ChrisTorng/android-codex-tools)",
-        "CodexCredits/2.0.34 (+https://github.com/ChrisTorng/CodexCredits)")
+        "CodexCredits/2.0.35 (+https://github.com/ChrisTorng/CodexCredits)")
     if name=="Scheduler":
         # Add the Banked Reset monitor hook to the staged copy.
         marker="            e.apply();\n            UsageHistory.recordSnapshot(c,snapshot(c));"

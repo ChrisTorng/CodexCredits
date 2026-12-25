@@ -60,7 +60,7 @@ jobs:
           Get-ChildItem release/ | Select-Object Name,Length
       # GitHub Actions artifact already downloads as a ZIP; avoid nesting a second ZIP.
       - uses: actions/upload-artifact@v4
-        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[publish-release]')) }}
+        if: ${{ github.event_name == 'workflow_dispatch' }}
         with:
           retention-days: 1
           name: CodexCredits-Windows-v${{ steps.stage.outputs.version }}-x64

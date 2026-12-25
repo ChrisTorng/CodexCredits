@@ -82,3 +82,16 @@ pub fn platform_status()->Result<serde_json::Value,String>{
     serde_json::from_str(&call("platformStatus",&[])?.ok_or("無 Android 狀態")?).map_err(|e|e.to_string())
 }
 pub fn open_system_settings(kind:&str)->Result<(),String>{call("openSystemSettings",&[kind]).map(|_|())}
+
+pub fn sync_status()->Result<serde_json::Value,String>{
+ serde_json::from_str(&call("syncStatus",&[])?.ok_or("同步狀態無法取得")?).map_err(|_|"同步格式錯誤".into())
+}
+pub fn sync_configure(value:&str)->Result<serde_json::Value,String>{
+ serde_json::from_str(&call("syncConfigure",&[value])?.ok_or("同步設定失敗")?).map_err(|_|"同步格式錯誤".into())
+}
+pub fn sync_disable()->Result<serde_json::Value,String>{
+ serde_json::from_str(&call("syncDisable",&[])?.ok_or("停用同步失敗")?).map_err(|_|"同步格式錯誤".into())
+}
+pub fn native_trigger()->Result<serde_json::Value,String>{
+ serde_json::from_str(&call("nativeTrigger",&[])?.ok_or("觸發結果無法取得")?).map_err(|_|"觸發結果格式錯誤".into())
+}

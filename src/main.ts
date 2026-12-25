@@ -1,4 +1,5 @@
 import {invoke} from "@tauri-apps/api/core";
+import {getVersion} from "@tauri-apps/api/app";
 import {listen} from "@tauri-apps/api/event";
 import {isPermissionGranted,requestPermission} from "@tauri-apps/plugin-notification";
 // Register only the line charts and components used by this UI.
@@ -22,6 +23,7 @@ type Settings={mode:Mode;missed_anchor_policy:MissedPolicy;sampling_minutes:numb
 type Usage={five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null;primary_confirmed:boolean;plan:string;allowed:boolean;limit_reached:boolean;checked_at:string};
 type Credit={id:string;title:string;description:string;expires_at:string};
 type Snapshot={settings:Settings;usage:Usage|null;credits:{count:number;available:Credit[]}|null;global:{last_reset_at:string|null;age_days:number|null;p24:number|null;p48:number|null;avg_days:number|null;median_days:number|null;median_estimate_at:string|null}|null;armed:boolean;ntfy_status:string;next:{at:number;kind:string;reason:string;auto_count:number}|null;projected_busy_until?:number|null;error:string|null;signed_in:boolean;refresh_in_progress?:boolean};
+type SyncStatus={enabled:boolean;endpoint:string|null;paired:boolean;role:"leader"|"follower"|"offline"|"disabled";leader:"desktop"|"android"|null;updated_at:number|null;error:string|null;version:string};
 type Sample={at:string;five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null};
 type Event={at:string;kind:string;detail:string};
 const $=(id:string)=>document.getElementById(id)!;
@@ -42,6 +44,7 @@ app.innerHTML=[
 '<section class="card compact"><h2>Global Reset</h2><p id="global-reset">尚無資料 · codex-reset.com</p></section>',
 '</main>',
 '<main class="page" id="page-schedule">',
+'<p class="note" id="sync-plan-note" role="status" hidden></p>',
 '<h3>模式</h3><div class="button-row mode-row"><select id="mode"><option value="off">關閉</option><option value="auto">持續接續（全週不設錨點）</option><option value="custom">自訂：錨點／接續</option></select><button id="apply-mode">套用</button></div>',
 '<section id="missed-policy-block" class="card compact"><div class="setting-row"><label for="missed-policy">錨點被占用</label><select id="missed-policy"><option value="at_reset">A．視窗結束立即接續</option><option value="next_slot">B．下一個預定時段接續</option><option value="skip_today">C．今日停止接續</option></select></div><p class="note" id="missed-policy-hint">06:00 若已有 5h 視窗，改在 11:00 補接續，後續依實際重置時間執行。</p></section>',
 '<section class="card compact"><h2>下次執行</h2><p id="alarm">尚未排程</p></section>',
@@ -58,9 +61,17 @@ app.innerHTML=[
 '</main>',
 '<main class="page" id="page-settings">',
 '<section class="card compact"><h2>ChatGPT</h2><p id="settings-account">尚未登入</p></section>',
+'<div class="setting-row version-row"><label>版本</label><span id="app-version" role="status">讀取中…</span></div>',
 '<div class="button-row"><button class="action" id="login">登入</button><button class="action" id="logout">登出</button></div>',
 '<div class="setting-row"><label for="theme">主題</label><select id="theme"><option value="system">跟隨系統</option><option value="light">淺色</option><option value="dark">深色</option></select></div>',
 '<div class="setting-row"><label for="sample">採樣間隔</label><select id="sample"><option value="10">10 分鐘</option><option value="15">15 分鐘</option><option value="30">30 分鐘</option><option value="60">60 分鐘</option></select></div>',
+ '<section class="card compact sync-card"><h2>跨裝置同步（選用）</h2><p id="sync-status" role="status" aria-live="polite">正在確認設定…</p>',
+'<p class="note">同一 ChatGPT 帳號登入，並在各裝置使用同一同步服務與配對碼。請先配對已有排程設定的裝置（例如手機）；配對後會同步目前主要裝置的排程，請在主要裝置調整設定。電腦優先更新及執行排程；手機保留排程喚醒，等待約 1–2 分鐘後重新查詢官方用量，必要時接手。雲端同步不可用時，各裝置仍依原排程及最新官方用量判斷。Banked Reset 只會嘗試同一指定額度，不會因失敗改用下一筆。不傳送 ChatGPT 登入憑證。</p>',
+'<form id="sync-form" autocomplete="off"><label for="sync-endpoint">同步服務 HTTPS 網址</label><input id="sync-endpoint" type="url" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="512" placeholder="https://…" required>',
+'<label for="sync-code">配對碼（64 位十六進位字元）</label><input id="sync-code" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none" maxlength="64" placeholder="輸入配對碼" required>',
+'<label class="sync-history"><input type="checkbox" id="sync-history">我確認既有本機歷程屬於目前登入帳號，同意一併上傳（預設不選；配對後新增歷程會同步）。</label>',
+'<div class="button-row"><button class="primary" id="sync-pair" type="submit" disabled>配對</button><button id="sync-recheck" type="button">重新檢查</button><button id="sync-disable" type="button" disabled>停用同步</button></div></form>',
+'<p class="note sync-feedback" id="sync-feedback" role="status" aria-live="polite" hidden></p></section>',
 '<h3>通知</h3><div class="button-row"><label class="notification-switch"><input type="checkbox" id="native-toggle">啟用通知</label><button id="native-permission" class="small" hidden>允許權限</button></div>',
 '<h3>ntfy（選用，預設關閉）</h3><input id="ntfy" type="url" spellcheck="false" placeholder="未設定，按「建立」產生隨機專屬網址">',
 '<div class="button-row ntfy-actions"><button id="ntfy-new">建立</button><button id="ntfy-test">測試</button><button id="ntfy-copy">複製</button><button id="ntfy-save">儲存</button></div>',
@@ -120,6 +131,116 @@ if(androidRuntime){
 }
 
 let snapshot:Snapshot|null=null;
+let syncStatus:SyncStatus|null=null;
+let syncStatusUnavailable=false,syncBusy=false,syncLoading=false,syncRevision=0;
+let runtimeVersion=false,syncMessage="";
+const syncEndpoint=$("sync-endpoint") as HTMLInputElement;
+const syncCode=$("sync-code") as HTMLInputElement;
+const syncHistory=$("sync-history") as HTMLInputElement;
+function showVersion(version:unknown){
+ if(typeof version==="string"&&/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)){
+  $("app-version").textContent="v"+version;return true;
+ }
+ return false;
+}
+async function loadVersion(){
+ try{runtimeVersion=showVersion(await getVersion());}catch{/* fallback to native sync status version */}
+ if(!runtimeVersion){
+  if(!showVersion(syncStatus?.version))$("app-version").textContent="無法讀取";
+ }
+}
+function syncPlanEditable(){
+ return !(syncStatus?.enabled&&syncStatus.paired&&syncStatus.role==="follower"&&!syncStatus.error&&!syncStatusUnavailable);
+}
+function renderSync(){
+ const s=syncStatus;
+ const available=!syncStatusUnavailable&&!!s;
+ const signed=!!snapshot?.signed_in;
+ const paired=!!s?.paired&&!!s?.enabled;
+ if(!signed){syncCode.value="";syncHistory.checked=false;}
+ const platform=(v:SyncStatus["leader"])=>v==="desktop"?"電腦":v==="android"?"手機":"尚未確認";
+ const details:string[]=[];
+ if(syncStatusUnavailable){
+  details.push("無法取得同步狀態");
+  if(paired)details.push("協調狀態未確認 · 依原排程及官方用量判斷");
+ }else if(!s){details.push("正在確認設定…");}
+ else if(!s.enabled){details.push("未啟用 · 僅本機");}
+ else if(!s.paired){details.push("未完成配對");}
+ else if(s.role==="offline"||s.error){details.push("同步異常／離線 · 依原排程及官方用量判斷");}
+ else if(s.role==="leader"){details.push("本機優先更新及排程 · "+platform(s.leader));}
+ else if(s.role==="follower"){details.push("待命 · 由"+platform(s.leader)+"優先更新及排程，本機保留備援");}
+ else{details.push("已啟用 · 尚未確認優先裝置");}
+ if(s?.enabled&&s.paired)details.push("最近同步："+(s.updated_at?fdate(new Date(s.updated_at*1000).toISOString()):"尚無紀錄"));
+ if(!signed)details.push("請先登入 ChatGPT");
+ $("sync-status").textContent=details.join("\n");
+ const planEditable=syncPlanEditable();
+ $("sync-plan-note").hidden=planEditable;
+ $("sync-plan-note").textContent=planEditable?"":"本機目前為備援，排程設定請在主要裝置（"+platform(s?.leader??null)+"）調整。";
+ for(const id of ["mode","apply-mode","missed-policy","weekly-edit","today-edit","tomorrow-edit","rule-save"]){
+  ($(id) as HTMLButtonElement|HTMLSelectElement).disabled=!planEditable;
+ }
+ // Never display raw IPC errors; a transport error could include a private credential.
+ $("sync-feedback").hidden=!syncMessage;
+ $("sync-feedback").textContent=syncMessage;
+ syncEndpoint.disabled=syncBusy||!signed||paired||!available;
+ syncCode.disabled=syncEndpoint.disabled;
+ syncHistory.disabled=syncEndpoint.disabled;
+ ($("sync-pair") as HTMLButtonElement).disabled=syncEndpoint.disabled;
+ ($("sync-disable") as HTMLButtonElement).disabled=syncBusy||!s?.enabled;
+ ($("sync-recheck") as HTMLButtonElement).disabled=syncBusy||syncLoading;
+ $("sync-pair").textContent=syncBusy?"處理中…":"配對";
+ if(s&&!runtimeVersion)showVersion(s.version);
+ if(s?.endpoint&&document.activeElement!==syncEndpoint&&(!syncEndpoint.value||paired))syncEndpoint.value=s.endpoint;
+}
+async function refreshSyncStatus(){
+ if(syncBusy||syncLoading)return;
+ syncLoading=true;renderSync();
+ const revision=syncRevision;
+ try{
+  const s=await invoke<SyncStatus>("sync_status");
+  if(revision===syncRevision){
+   if(!s||typeof s.enabled!=="boolean")throw new Error("invalid status");
+   syncStatus=s;syncStatusUnavailable=false;
+  }
+ }catch{
+  if(revision===syncRevision)syncStatusUnavailable=true;
+ }finally{syncLoading=false;renderSync();}
+}
+$("sync-recheck").onclick=()=>{syncMessage="";void refreshSyncStatus();};
+($("sync-form") as HTMLFormElement).onsubmit=async e=>{
+ e.preventDefault();
+ if(syncBusy||syncStatusUnavailable||!snapshot?.signed_in||syncStatus?.paired)return;
+ syncMessage="";
+ let endpoint:URL;
+ try{
+  endpoint=new URL(syncEndpoint.value.trim());
+  if(endpoint.protocol!=="https:"||endpoint.username||endpoint.password||endpoint.search||endpoint.hash)throw Error();
+ }catch{syncMessage="請輸入無帳密、查詢參數或片段的 HTTPS 網址。";renderSync();return;}
+ if(!/^[0-9a-fA-F]{64}$/.test(syncCode.value)){
+  syncMessage="配對碼須為 64 位十六進位字元。";renderSync();return;
+ }
+ const code=syncCode.value.toLowerCase(),includeHistory=syncHistory.checked;
+ syncCode.value="";syncHistory.checked=false;
+ syncBusy=true;syncRevision++;renderSync();
+ try{
+  syncStatus=await invoke<SyncStatus>("sync_configure",{endpoint:endpoint.toString(),code,includeHistory});
+  syncStatusUnavailable=false;
+  syncMessage=syncStatus.paired?"配對完成。":"尚未完成配對，請重新確認同步服務與配對碼。";
+ }catch{syncMessage="配對失敗，請檢查網路、登入帳號、同步服務與配對碼後重試。";}
+ finally{syncBusy=false;renderSync();void refreshSyncStatus();}
+};
+$("sync-disable").onclick=async()=>{
+ if(syncBusy||!syncStatus?.enabled)return;
+ if(!confirm("停用本機跨裝置同步？不會刪除本機歷程或變更既有排程設定。"))return;
+ syncMessage="";syncBusy=true;syncRevision++;renderSync();
+ try{
+  syncStatus=await invoke<SyncStatus>("sync_disable");
+  syncStatusUnavailable=false;
+  syncMessage="已停用本機同步。";
+ }catch{syncMessage="停用失敗，請重新確認同步狀態後再試。";}
+ finally{syncCode.value="";syncHistory.checked=false;syncBusy=false;renderSync();void refreshSyncStatus();}
+};
+
 let samples:Sample[]=[];
 const chronological=(rows:Sample[]):Sample[]=>rows.filter(s=>Number.isFinite(Date.parse(s.at)))
  .sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));
@@ -275,6 +396,8 @@ function showPage(name:string){
  const group=name==="status"||name==="history"?"usage":"planning";
  const pages=wideLayout.matches?(group==="usage"?["status","history"]:["schedule","settings"]):[name];
  if(pages.includes("settings")){void refreshNotificationPermission();void checkAlarmPolicy();}
+ else{syncCode.value="";syncHistory.checked=false;}
+ if(pages.includes("settings")||pages.includes("schedule"))void refreshSyncStatus();
  for(const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".tab"))){
   const selected=btn.dataset.group?btn.dataset.group===group:btn.dataset.tab===name;
   btn.classList.toggle("active",selected);btn.setAttribute("aria-selected",String(selected));
@@ -462,6 +585,7 @@ function draw(){
 }
 let requestedLoginPage=false;
 function render(){
+ renderSync();
  if(!snapshot)return;
  const s=snapshot,u=s.usage,mode=s.settings.mode;
  const authInvalid=!!s.error&&/401|重新登入|登入逾期|憑證已失效|sign in again|credentials are incomplete/i.test(s.error);
@@ -616,7 +740,7 @@ async function refreshIfStale(){
  lastForegroundRefresh=now;
  await refresh();
 }
-const foregroundUpdate=()=>{if(!document.hidden){if($("page-settings").classList.contains("visible"))void checkAlarmPolicy();void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});}};
+const foregroundUpdate=()=>{if(!document.hidden){if($("page-settings").classList.contains("visible"))void checkAlarmPolicy();if($("page-settings").classList.contains("visible")||$("page-schedule").classList.contains("visible"))void refreshSyncStatus();void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});}};
 document.addEventListener("visibilitychange",foregroundUpdate);
 window.addEventListener("focus",foregroundUpdate);
 $("top-refresh").onclick=refresh;$("check").onclick=refresh;
@@ -633,9 +757,11 @@ $("trigger").onclick=async()=>{
  }catch(e){toast("Codex 請求未完成："+String(e));await loadLocalState();}
  finally{if(snapshot)render();}
 };
+let selectedBankedCredit:Credit|undefined;
 $("reset-action").onclick=()=>{
  const s=snapshot;if(!s)return;
  const credit=nearestCredit(s.credits?.available??[]);
+ selectedBankedCredit=credit;
  const eligibility=bankedResetEligibility(s.usage);
  const checkedAt=s.usage?.checked_at?Date.parse(s.usage.checked_at):0;
  const fresh=Number.isFinite(checkedAt)&&checkedAt>0&&Date.now()-checkedAt<=15*60000;
@@ -653,7 +779,8 @@ $("reset-action").onclick=()=>{
   (eligibility.fiveCovered?"":"\n目前方案只涵蓋每週額度。")+
   (credit?"\n本次使用：到期 "+fdate(credit.expires_at)+" · 剩 "+bankedCountdown(credit.expires_at):"\n目前沒有有效的 Banked Reset");
  $("reset-arm").textContent=s.armed?"取消待命":"用盡後自動使用一次";
- ($("reset-arm") as HTMLButtonElement).disabled=!s.armed&&!credit;
+ ($("reset-arm") as HTMLButtonElement).disabled=(!s.armed&&!credit)||!syncPlanEditable();
+ $("reset-arm").title=syncPlanEditable()?"":"請在主要裝置調整自動重置設定";
  ($("reset-exhausted") as HTMLButtonElement).disabled=!canRedeem||!(s.usage?.five_hour===100||s.usage?.weekly===100||s.usage?.limit_reached);
  ($("reset-now") as HTMLButtonElement).disabled=!canRedeem;
  ($("reset-dialog") as HTMLDialogElement).showModal();
@@ -665,17 +792,19 @@ resetDialog.addEventListener("click",event=>{
  if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)resetDialog.close();
 });
 $("reset-cancel").onclick=()=>resetDialog.close();
-$("reset-arm").onclick=async()=>{try{await call("toggle_banked_armed");($("reset-dialog") as HTMLDialogElement).close();await load();if(snapshot?.armed)await refresh();}catch(e){toast(String(e));}};
+$("reset-arm").onclick=async()=>{if(!syncPlanEditable()){toast("請在主要裝置調整自動重置設定");return;}try{await call("toggle_banked_armed",{creditId:selectedBankedCredit?.id??null});($("reset-dialog") as HTMLDialogElement).close();await load();if(snapshot?.armed)await refresh();}catch(e){toast(String(e));}};
 for(const [id,partial] of [["reset-exhausted",false],["reset-now",true]] as const){
  $(id).onclick=async()=>{
+  const credit=selectedBankedCredit;
+  if(!credit){toast("目前沒有已選取的有效 Banked Reset，請重新開啟管理畫面");return;}
   const status=bankedResetEligibility(snapshot?.usage);
   if(!status.eligible){toast("目前不需要重置：適用額度必須低於 80% 剩餘");return;}
-  const warning="即將消耗一張 Banked Reset。\n"+
+  const warning="即將消耗一張 Banked Reset（到期 "+fdate(credit.expires_at)+"）。\n"+
    "目前：5h 尚餘 "+bankedQuotaLabel(status.fiveRemaining)+"、每週尚餘 "+bankedQuotaLabel(status.weeklyRemaining)+"。\n"+
    "未用完的額度不會累加；重置可能使目前週期提前結束，並改變下次自動重置時間。此操作無法復原。\n"+
    (partial?"確認現在使用？":"確認立即重置已用盡的用量？");
   if(!confirm(warning))return;
-  try{await call("banked_reset",{allowPartial:partial});($("reset-dialog") as HTMLDialogElement).close();toast("Banked Reset 已執行");await refresh();}
+  try{await call("banked_reset",{allowPartial:partial,creditId:credit.id});($("reset-dialog") as HTMLDialogElement).close();toast("Banked Reset 已執行");await refresh();}
   catch(e){toast("Banked Reset 未完成："+String(e));}
  };
 }
@@ -968,9 +1097,12 @@ const obs=new ResizeObserver(resizeVisibleCharts);
 obs.observe($("app"));
 void listen("credits:updated",()=>{
  void loadLocalState().catch(e=>toast("本機用量同步失敗："+String(e)));
+ if($("page-settings").classList.contains("visible")||$("page-schedule").classList.contains("visible"))void refreshSyncStatus();
 });
 type LocalState={snapshot:Snapshot;history:Sample[];events:Event[]};
 async function initialize(){
+ void loadVersion();
+ void refreshSyncStatus();
  // One local IPC restores the saved snapshot, samples, and events before online refresh.
  try{await loadLocalState();}
  catch(e){toast("讀取本機資料失敗："+String(e));}
@@ -987,5 +1119,5 @@ void initialize();
 // Refresh the local expiry countdown even when quota polling is idle.
 setInterval(()=>{
  if(snapshot)render();
- if(!document.hidden){void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});}
+ if(!document.hidden){void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});if($("page-settings").classList.contains("visible")||$("page-schedule").classList.contains("visible"))void refreshSyncStatus();}
 },60_000);

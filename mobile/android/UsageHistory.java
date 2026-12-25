@@ -14,6 +14,9 @@ import java.util.List;
 final class UsageHistory {
     private static final String KEY_SAMPLES="usage_samples_v1";
     private static final String KEY_EVENTS="usage_history_events_v1";
+    private static final String KEY_LOCAL_REVISION="usage_history_local_revision";
+    static long localRevision(Context c){return prefs(c).getLong(KEY_LOCAL_REVISION,0);}
+    private static void localChanged(Context c){prefs(c).edit().putLong(KEY_LOCAL_REVISION,localRevision(c)+1).apply();}
     private static final long KEEP_MS=8L*24*60*60_000L;
     private static final String RESET_API="https://codex-reset.com/api/timeline";
     private static final String KEY_GLOBAL_STATS="global_reset_stats_v1";
@@ -74,6 +77,7 @@ final class UsageHistory {
         }
         pruneSamples(samples,now);
         saveSamples(c,samples);
+        localChanged(c);
 
         if(prev!=null)detectTransitions(c,prev,cur);
     }
@@ -89,6 +93,7 @@ final class UsageHistory {
         long min=now-KEEP_MS;
         events.removeIf(e->e.at<min);
         saveEvents(c,events);
+        localChanged(c);
     }
 
     static GlobalResetStats loadGlobalResetStats(Context c){
@@ -217,6 +222,28 @@ final class UsageHistory {
         }catch(Exception ignored){}
         out.sort(Comparator.comparingLong(e->e.at));
         return out;
+    }
+
+    static synchronized void mergeSync(Context c,List<JSONObject> rows)throws Exception{
+        List<Sample> samples=loadSamples(c); List<Event> events=loadEvents(c);
+        java.util.Set<Long> sampleIds=new java.util.HashSet<>();
+        for(Sample sample:samples)sampleIds.add(sample.at);
+        java.util.Set<String> eventIds=new java.util.HashSet<>();
+        for(Event event:events)eventIds.add(event.at+"\0"+event.type+"\0"+event.label+"\0"+event.source);
+        for(JSONObject row:rows){
+            long at=row.getLong("at");
+            if(at<System.currentTimeMillis()-KEEP_MS)continue;
+            if("sample".equals(row.getString("type"))){
+                if(sampleIds.add(at))samples.add(new Sample(at,row.optDouble("primaryUsed",0),row.optDouble("weeklyUsed",0),
+                    row.optBoolean("primaryConfirmed",false),row.optLong("primaryReset",0)*1000L,row.optLong("weeklyReset",0)*1000L,row.optInt("bankedCount",0)));
+            }else if("event".equals(row.getString("type"))){
+                String type=row.getString("eventType"),label=row.getString("label"),source=row.getString("source");
+                if(eventIds.add(at+"\0"+type+"\0"+label+"\0"+source))events.add(new Event(at,type,label,source));
+            }
+        }
+        samples.sort(Comparator.comparingLong(x->x.at));events.sort(Comparator.comparingLong(x->x.at));
+        pruneSamples(samples,System.currentTimeMillis());events.removeIf(e->e.at<System.currentTimeMillis()-KEEP_MS);
+        saveSamples(c,samples);saveEvents(c,events);
     }
 
     private static void detectTransitions(Context c,Sample prev,Sample cur){

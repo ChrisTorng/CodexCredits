@@ -5,7 +5,7 @@
 ## 下載
 
 - Android：[最新版 APK](https://raw.githubusercontent.com/ChrisTorng/CodexCredits/apk-download/CodexCredits-Android.apk)（原簽章，可覆蓋安裝）。
-- Windows：[建置與下載](https://github.com/ChrisTorng/CodexCredits/actions/workflows/windows.yml)；需要 WebView2，若需原生通知請使用安裝程式。
+- Windows：[最新版安裝程式或可攜版](https://github.com/ChrisTorng/CodexCredits/releases/latest)；需要 WebView2，若需原生通知請使用安裝程式。
 - [正式版本](https://github.com/ChrisTorng/CodexCredits/releases)
 
 ## 功能
@@ -15,6 +15,7 @@
 - 關閉／重置後自動／自訂錨點與接續排程，支援今天、明天覆寫及錯過錨點的處理。
 - 手動觸發與 Banked Reset 預設須確認；自動排程預設關閉。每次操作前重新核對額度；已送出的排程請求在確認期間只查詢用量，確認後才扣減接續次數。
 - 首次啟動時開啟 ChatGPT OAuth 登入；取消後可從設定重試。支援系統／淺色／深色主題、取樣間隔及選用的私人 ntfy 通知。
+- 選用[跨裝置同步](docs/CROSS_DEVICE_SYNC.md)：同一帳號的額度、歷程與排程，電腦在線時優先更新，手機備援；同步失敗仍可獨立執行。設定頁顯示實際版本。
 - Android：設定頁顯示精確鬧鐘、電池最佳化、背景限制及最近鬧鐘／備援工作狀態，可前往系統設定。使用 Android 標準 API；個別裝置可能另有額外背景限制，依系統設定調整。省電、網路或強制停止可能延遲排程；強制停止後須重新開啟。
 - Windows：關閉視窗縮至系統匣，Quit 結束排程；睡眠或關機期間不會執行。
 

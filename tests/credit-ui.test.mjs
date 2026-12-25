@@ -25,9 +25,10 @@ test("history 06/12/18 labels exist with no real 5h window",()=>{
 test("all valid banked credits sorted by expiry, including equal-expiry entries",()=>{
  const credits=[
   {id:"last",expires_at:future(8*DAY)},{id:"expired",expires_at:future(-DAY)},
-  {id:"first",expires_at:future(DAY)},{id:"second",expires_at:future(3*DAY)}
+  {id:"first-z",expires_at:future(DAY)},{id:"second",expires_at:future(3*DAY)},{id:"first-a",expires_at:future(DAY)}
  ];
- assert.deepEqual(activeCreditsByExpiry(credits,now).map(c=>c.id),["first","second","last"]);
+ assert.deepEqual(activeCreditsByExpiry(credits,now).map(c=>c.id),["first-a","first-z","second","last"]);
+ assert.equal(nearestCredit([...credits].reverse(),now)?.id,"first-a");
  assert.equal(credits[0].id,"last"); // API payload remains unchanged
 });
 test("compact expiration omits year, seconds and timezone suffix",()=>{

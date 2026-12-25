@@ -5,6 +5,7 @@ mod credentials;
 mod oauth;
 mod engine;
 mod banked_reminder;
+#[cfg(not(target_os="android"))] mod device_sync;
 #[cfg(desktop)] mod tray_status;
 #[cfg(target_os="android")] mod android_bridge;
 #[cfg(target_os="android")] mod legacy;
@@ -32,6 +33,8 @@ struct State{
  updating:tokio::sync::Mutex<()>,
  action:tokio::sync::Mutex<()>,
  login_busy:tokio::sync::Mutex<()>,
+ #[cfg(not(target_os="android"))] sync:Mutex<device_sync::Runtime>,
+ #[cfg(not(target_os="android"))] sync_io:tokio::sync::Mutex<()> ,
 }
 #[derive(Serialize)]
 struct LocalState{
@@ -131,6 +134,9 @@ fn snapshot_engine_copy_releases_lock_and_preserves_projection(){
  assert!(state.try_lock().is_ok(),"snapshot_engine must release the scheduler lock");
 }
 fn record(s:&State,kind:&str,message:&str){
+ #[cfg(not(target_os="android"))]
+ {if !device_sync::event(s,kind,message){device_sync::local_event(s,kind,message);}}
+ #[cfg(target_os="android")]
  let _=storage::event(&s.db.lock().unwrap(),kind,message);
 }
 fn replan(s:&State){
@@ -293,17 +299,29 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
  let _guard=s.updating.lock().await;
  let access=oauth::valid_access().await?;
  let mut value=api::fetch_usage(&access.token,access.account_id.as_deref()).await?;
+ #[cfg(not(target_os="android"))]
+ if device_sync::enabled(s)&&!device_sync::owns(s,access.account_id.as_deref()){
+  device_sync::invalidate(s);
+
+ }
  let before=s.usage.lock().unwrap().clone();
  let confirmed_reset=storage::get_meta(&s.db.lock().unwrap(),"five_trigger_verified_reset_v2");
  value.primary_confirmed=value.primary_confirmed||confirmed_primary_at(&value,before.as_ref(),confirmed_reset.as_ref(),now());
+ #[cfg(not(target_os="android"))]
+ {
+  let queued=device_sync::enabled(s)&&device_sync::owns(s,access.account_id.as_deref())&&device_sync::sample(s,access.account_id.as_deref(),&value).is_ok();
+  if !queued{
+   device_sync::local_sample(s,access.account_id.as_deref(),&value)?;
+  }
+ }
  {
   let db=s.db.lock().unwrap();
-  #[cfg(not(target_os="android"))]
-  storage::add_sample(&db,value.five_hour,value.weekly,value.five_reset.as_deref(),value.weekly_reset.as_deref())?;
   #[cfg(target_os="android")]
   legacy::sync_native(&db)?;
    storage::save_cached(&db,"last_usage",&value)?;
   let _=storage::cleanup(&db,s.settings.lock().unwrap().retention_days);
+  #[cfg(not(target_os="android"))]
+  device_sync::clean_provenance(&db);
  }
  *s.usage.lock().unwrap()=Some(value.clone());
  *s.error.lock().unwrap()=None;
@@ -402,17 +420,47 @@ async fn notify(s:&State,title:&str,message:&str){
   };
  }
 }
-async fn trigger(s:&State,followups:u8,kind:&str)->Result<TriggerOutcome,String>{
+#[cfg(not(target_os="android"))]
+async fn trigger(s:&State,followups:u8,kind:&str,planned:Option<&engine::Next>)->Result<TriggerOutcome,String>{
  let _action=s.action.lock().await;
+ if kind!="手動"&&s.engine.lock().unwrap().pending.is_some(){return Err("先前 5h 請求仍待確認".into())}
  let q=refresh_internal(s,false).await?;
  engine::can_trigger(&q,now())?;
  let access=oauth::valid_access().await?;
  let requested_at=now();
+ let from_recovery=planned.is_some_and(|p|p.kind==engine::Kind::Recovery);
+ let resume_date=planned.filter(|p|p.kind==engine::Kind::Resume)
+  .and_then(|p|chrono::DateTime::<chrono::Utc>::from_timestamp(p.at,0))
+  .map(|v|v.with_timezone(&chrono::Local).date_naive());
+ let action=device_sync::begin(s,access.account_id.as_deref(),"five",kind=="手動",
+  serde_json::json!({"requested_at":requested_at,"expected_reset":requested_at+5*3600,
+   "prior_reset":engine::reset_timestamp(q.five_reset.as_ref()),"auto_count":followups,
+   "from_recovery":from_recovery,"resume_date":resume_date})).await?;
+ // Recheck AFTER acquiring the account-wide mutation mutex.
+ if device_sync::enabled(s){
+  match api::fetch_usage(&access.token,access.account_id.as_deref()).await {
+   Ok(mut fresh)=>{
+    fresh.primary_confirmed=fresh.primary_confirmed||confirmed_primary_at(&fresh,Some(&q),None,now());
+    if let Err(e)=engine::can_trigger(&fresh,now()){
+     device_sync::finish(s,access.account_id.as_deref(),action.as_ref(),"not_sent").await?;return Err(e)
+   }},
+   Err(e)=>{device_sync::finish(s,access.account_id.as_deref(),action.as_ref(),"not_sent").await?;return Err(e)}
+  }
+ }
+ if device_sync::enabled(s)&&kind!="手動"{
+  let mut e=s.engine.lock().unwrap();
+  e.pending=Some(engine::PendingVerification{at:requested_at+150,expected_reset:requested_at+5*3600,auto_count:followups,from_recovery,resume_date});
+  drop(e);replan(s);
+ }
  // Wait for the terminal SSE response, not merely HTTP 200.
- api::trigger_minimal(&access.token,access.account_id.as_deref()).await?;
+ if let Err(e)=api::trigger_minimal(&access.token,access.account_id.as_deref()).await{
+  let _=device_sync::finish(s,access.account_id.as_deref(),action.as_ref(),"uncertain").await;return Err(e)
+ }
  tokio::time::sleep(Duration::from_secs(2)).await;
  let mut after=refresh_internal(s,false).await?;
  let outcome=classify_trigger(&q,&after,requested_at);
+ if outcome!=TriggerOutcome::Pending{s.engine.lock().unwrap().pending=None;}
+ device_sync::finish(s,access.account_id.as_deref(),action.as_ref(),if outcome==TriggerOutcome::Started{"confirmed"}else{"uncertain"}).await?;
  match outcome {
   TriggerOutcome::Started=>{
    after.primary_confirmed=true;
@@ -445,7 +493,7 @@ async fn trigger(s:&State,followups:u8,kind:&str)->Result<TriggerOutcome,String>
  Ok(outcome)
 }
 #[cfg(not(target_os="android"))]
-async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<(),String>{
+async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool)->Result<(),String>{
  let _action=s.action.lock().await;
  let current=refresh_internal(s,true).await?;
  // Always re-check the server's latest quota before redemption, even if
@@ -463,11 +511,29 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<()
   .filter_map(|c|chrono::DateTime::parse_from_rfc3339(&c.expires_at)
     .ok().map(|expiry|(c,expiry.timestamp())))
   .filter(|(_,expiry)|*expiry>now())
-  .min_by_key(|(_,expiry)|*expiry)
+  .min_by(|(a,ae),(b,be)|ae.cmp(be).then_with(||a.id.cmp(&b.id)))
   .map(|(credit,_)|credit)
   .ok_or("目前沒有有效的 Banked Reset")?;
  if c.count<=0{return Err("Banked Reset 可用次數為 0".into())}
- let windows=api::consume_credit(&access.token,access.account_id.as_deref(),&credit.id).await?;
+ let action=device_sync::begin(s,access.account_id.as_deref(),"banked",manual,
+  serde_json::json!({"requested_at":now(),"credit_id":credit.id,"credit_expires":credit.expires_at})).await?;
+ if device_sync::enabled(s){
+  let fresh=api::fetch_usage(&access.token,access.account_id.as_deref()).await;
+  let fresh_credits=api::fetch_credits(&access.token,access.account_id.as_deref()).await;
+  if !fresh.as_ref().is_ok_and(|q|api::banked_reset_eligible(q)&&(allow_partial||engine::exhausted(q)))||
+     !fresh_credits.as_ref().is_ok_and(|q|q.available.iter().any(|v|v.id==credit.id)){
+    device_sync::finish(s,access.account_id.as_deref(),action.as_ref(),"not_sent").await?;
+    return Err("最新用量或 Banked Reset 已變更；未發送請求".into())
+  }
+ }
+ if !manual&&device_sync::enabled(s){
+  *s.armed.lock().unwrap()=None;
+  storage::set_meta(&s.db.lock().unwrap(),"banked_armed",None)?;
+ }
+ let windows=match api::consume_credit(&access.token,access.account_id.as_deref(),&credit.id).await{
+  Ok(v)=>v,Err(e)=>{let _=device_sync::finish(s,access.account_id.as_deref(),action.as_ref(),"uncertain").await;return Err(e)}
+ };
+ device_sync::finish(s,access.account_id.as_deref(),action.as_ref(),if windows>0{"confirmed"}else{"uncertain"}).await?;
  if windows<=0{return Err("OpenAI 未確認重置任何用量視窗；請重新整理官方 Usage 確認 Banked Reset 仍在，避免重複嘗試".into())}
  *s.armed.lock().unwrap()=None;
  {
@@ -485,6 +551,13 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<()
 #[tauri::command]fn get_snapshot(s:tauri::State<'_,Arc<State>>)->Snapshot{snapshot(&s)}
 #[tauri::command]fn save_settings(s:tauri::State<'_,Arc<State>>,settings:schedule::Settings)->Result<Snapshot,String>{
  if !settings.valid(){return Err("設定不正確：請檢查排程、ntfy 網址與採樣間隔".into())}
+ #[cfg(not(target_os="android"))]
+ if device_sync::enabled(&s)&&!device_sync::leader(&s){
+  let old=s.settings.lock().unwrap().clone();
+  if serde_json::json!([old.mode,old.missed_anchor_policy,old.rules,old.overrides])!=serde_json::json!([settings.mode,settings.missed_anchor_policy,settings.rules,settings.overrides]){
+   return Err("請在主要裝置調整共用排程".into());
+  }
+ }
  if settings.mode!=schedule::Mode::Off&&token().is_err(){return Err("請先登入才能啟用自動排程".into())}
  {
   let db=s.db.lock().unwrap();storage::save_settings(&db,&settings)?;
@@ -505,18 +578,35 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<()
   let mut e=s.engine.lock().unwrap();e.chain_remaining=0;e.chain_reset=None;e.chain_retry_at=None;
   record(&s,"mode","排程模式已變更");
  }
- replan(&s);Ok(snapshot(&s))
+ replan(&s);
+ #[cfg(not(target_os="android"))]
+ if device_sync::enabled(&s){let state=s.inner().clone();tauri::async_runtime::spawn(async move{let _=device_sync::exchange(&state).await;let _=state.app.emit("credits:updated",());});}
+ Ok(snapshot(&s))
 }
 #[tauri::command]async fn login_with_chatgpt(app:AppHandle,s:tauri::State<'_,Arc<State>>)->Result<Snapshot,String>{
  let _busy=s.login_busy.try_lock().map_err(|_|"登入程序已進行中")?;
  let session=oauth::browser_login().await?;
- {let _guard=s.updating.lock().await;oauth::save_session(&session)?;}
+ {let _action=s.action.lock().await;let _guard=s.updating.lock().await;
+  #[cfg(not(target_os="android"))]
+  {device_sync::invalidate(&s);
+   let previous=oauth::local_account_id().ok();
+   oauth::save_session(&session)?;
+   if previous!=oauth::local_account_id().ok(){
+    *s.usage.lock().unwrap()=None;*s.credits.lock().unwrap()=None;*s.armed.lock().unwrap()=None;
+    *s.engine.lock().unwrap()=engine::Engine::default();
+    let db=s.db.lock().unwrap();
+    for key in ["last_usage","last_credits","banked_armed","five_trigger_verified_reset_v2","five_pending_verification_v1","chain_remaining_v1","chain_reset_v1","chain_retry_at_v1","missed_anchor_recovery_v1","missed_anchor_recovery_done","day_resume_done_v1"]{let _=storage::set_meta(&db,key,None);}
+   }
+  }
+  #[cfg(target_os="android")] oauth::save_session(&session)?;}
  *s.error.lock().unwrap()=None;
  record(&s,"login","ChatGPT 登入成功");
  let _=app.emit("credits:updated",());Ok(snapshot(&s))
 }
 #[tauri::command]async fn sign_out(s:tauri::State<'_,Arc<State>>)->Result<Snapshot,String>{
+ let _action=s.action.lock().await;
  let _guard=s.updating.lock().await;
+ #[cfg(not(target_os="android"))] device_sync::invalidate(&s);
  credentials::sign_out()?;
  #[cfg(target_os="android")]
  android_bridge::clear_auth()?;
@@ -549,18 +639,26 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<()
  let _=app.emit("credits:updated",());result
 }
 #[tauri::command]async fn manual_trigger(app:AppHandle,s:tauri::State<'_,Arc<State>>)->Result<TriggerOutcome,String>{
- let result=trigger(&s,0,"手動").await;
+ #[cfg(not(target_os="android"))]
+ let result=trigger(&s,0,"手動",None).await;
+ #[cfg(target_os="android")]
+ let result=match tokio::task::spawn_blocking(android_bridge::native_trigger).await {
+  Ok(Ok(v)) if v["ok"]==true => match v["outcome"].as_str(){Some("started")=>Ok(TriggerOutcome::Started),Some("unchanged")=>Ok(TriggerOutcome::Unchanged),_=>Ok(TriggerOutcome::Pending)},
+  Ok(Ok(v))=>Err(v["error"].as_str().unwrap_or("觸發未完成").to_owned()),
+  Ok(Err(e))=>Err(e),Err(_)=>Err("觸發工作未完成".into())
+ };
  if let Err(ref e)=result{record(&s,"error",&format!("手動 Codex 請求失敗: {e}"));}
+ #[cfg(not(target_os="android"))]
+ let _=device_sync::exchange(&s).await;
  let _=app.emit("credits:updated",());
  result
 }
-#[tauri::command]async fn banked_reset(app:AppHandle,s:tauri::State<'_,Arc<State>>,allow_partial:bool)->Result<Snapshot,String>{
+#[tauri::command]async fn banked_reset(app:AppHandle,s:tauri::State<'_,Arc<State>>,allow_partial:bool,credit_id:Option<String>)->Result<Snapshot,String>{
+ let id=credit_id.filter(|v|!v.is_empty()).ok_or("請選定 Banked Reset")?;
  #[cfg(target_os="android")]
  {
   let _action=s.action.lock().await;
-  let id=s.credits.lock().unwrap().as_ref()
-   .and_then(|credits|banked_reminder::nearest(credits,now()).map(|(credit,_)|credit.id.clone()))
-   .ok_or("沒有可用的 Banked Reset")?;
+
   let applied=tokio::task::spawn_blocking(move||android_bridge::consume_banked(allow_partial,&id))
    .await.map_err(|e|e.to_string())??;
   let _=refresh_internal(&s,true).await;
@@ -568,18 +666,24 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<()
   if !applied{return Err("原選定的 Banked Reset 未使用；請檢查最新用量與歷程".into())}
  }
  #[cfg(not(target_os="android"))]
- consume(&s,allow_partial,None).await?;
+ {
+  consume(&s,allow_partial,Some(id),true).await?;
+  let _=device_sync::exchange(&s).await;
+ }
  let _=app.emit("credits:updated",());Ok(snapshot(&s))
 }
-#[tauri::command]fn toggle_banked_armed(s:tauri::State<'_,Arc<State>>)->Result<Snapshot,String>{
+#[tauri::command]fn toggle_banked_armed(s:tauri::State<'_,Arc<State>>,credit_id:Option<String>)->Result<Snapshot,String>{
+ #[cfg(not(target_os="android"))]
+ if device_sync::enabled(&s)&&!device_sync::leader(&s){return Err("請在主要裝置調整共用排程".into());}
  #[cfg(target_os="android")]
  let was_armed=android_bridge::banked_armed()?;
  #[cfg(not(target_os="android"))]
  let was_armed=s.armed.lock().unwrap().is_some();
  let next=if was_armed{None}else{
+  let id=credit_id.filter(|v|!v.is_empty()).ok_or("請選定 Banked Reset")?;
   let credit=s.credits.lock().unwrap().as_ref()
-   .and_then(|x|banked_reminder::nearest(x,now()).map(|(credit,_)|credit.id.clone()))
-   .ok_or("沒有可用的 Banked Reset")?;
+   .and_then(|x|x.available.iter().find(|c|c.id==id&&engine::reset_timestamp(Some(&c.expires_at)).is_some_and(|r|r>now())).map(|c|c.id.clone()))
+   .ok_or("選定的 Banked Reset 已不可用")?;
   Some(credit)
  };
  #[cfg(target_os="android")]
@@ -593,6 +697,8 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<()
   *s.armed.lock().unwrap()=next.clone();
  }
  record(&s,"banked_reset",if next.is_some(){"Banked Reset 用盡後自動使用一次 · 已待命"}else{"取消 Banked Reset 待命"});
+ #[cfg(not(target_os="android"))]
+ if device_sync::enabled(&s){let state=s.inner().clone();tauri::async_runtime::spawn(async move{let _=device_sync::exchange(&state).await;let _=state.app.emit("credits:updated",());});}
  Ok(snapshot(&s))
 }
 #[tauri::command]async fn ntfy_test(s:tauri::State<'_,Arc<State>>)->Result<String,String>{
@@ -615,6 +721,15 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>)->Result<()
  #[cfg(target_os="android")]
  if token().is_ok(){
   if let Ok(platform)=android_bridge::platform_status(){
+   if let Some(plan)=platform["sync_plan"].as_object(){
+    let local_settings=s.settings.lock().unwrap().clone();
+    if let Ok(mut settings)=serde_json::to_value(local_settings){
+     for field in ["mode","missed_anchor_policy","rules","overrides"]{if let Some(v)=plan.get(field){settings[field]=v.clone();}}
+     if let Ok(settings)=serde_json::from_value::<schedule::Settings>(settings){
+      if settings.valid(){let _=storage::save_settings(&s.db.lock().unwrap(),&settings);*s.settings.lock().unwrap()=settings;}
+     }
+    }
+   }
    if let Ok(candidate)=serde_json::from_value::<api::Usage>(platform["usage"].clone()){
     let stamp=chrono::DateTime::parse_from_rfc3339(&candidate.checked_at).ok();
     let restored={
@@ -666,7 +781,9 @@ fn defer_scheduled_retry(s:&State,planned:&engine::Next,seconds:i64){
   reason:format!("失敗後 {} 分鐘再檢查",seconds/60),
  });
 }
+#[cfg(not(target_os="android"))]
 async fn run_planned(s:&State,planned:engine::Next){
+
  let mode=s.settings.lock().unwrap().mode.clone();
  if mode==schedule::Mode::Off{return;}
  if engine::is_stale(now(),planned.at){
@@ -755,7 +872,7 @@ async fn run_planned(s:&State,planned:engine::Next){
   if planned.kind==engine::Kind::Chain{s.engine.lock().unwrap().chain_remaining.saturating_sub(1)}
   else{planned.auto_count}
  }else{0};
- match trigger(s,followups,"排程").await{
+ match trigger(s,followups,"排程",Some(&planned)).await{
   Ok(TriggerOutcome::Started)=>{
    if planned.kind==engine::Kind::Resume{
     let mut e=s.engine.lock().unwrap();
@@ -818,6 +935,24 @@ async fn run_planned(s:&State,planned:engine::Next){
   let mut e=s.engine.lock().unwrap();e.chain_remaining=0;e.chain_reset=None;e.chain_retry_at=None;
  }
  replan(s);
+}
+#[tauri::command]
+async fn sync_status(s:tauri::State<'_,Arc<State>>)->Result<serde_json::Value,String>{
+ #[cfg(not(target_os="android"))] {serde_json::to_value(device_sync::status(&s)).map_err(|_|"同步格式錯誤".into())}
+ #[cfg(target_os="android")] {let _=s;tokio::task::spawn_blocking(android_bridge::sync_status).await.map_err(|_|"同步工作失敗")?}
+}
+#[tauri::command]
+async fn sync_configure(s:tauri::State<'_,Arc<State>>,endpoint:String,code:String,include_history:bool)->Result<serde_json::Value,String>{
+ #[cfg(not(target_os="android"))] {serde_json::to_value(device_sync::configure(&s,endpoint,code,include_history).await?).map_err(|_|"同步格式錯誤".into())}
+ #[cfg(target_os="android")] {
+  let _=s;let payload=serde_json::json!({"endpoint":endpoint,"code":code,"includeHistory":include_history}).to_string();
+  tokio::task::spawn_blocking(move||android_bridge::sync_configure(&payload)).await.map_err(|_|"同步工作失敗")?
+ }
+}
+#[tauri::command]
+async fn sync_disable(s:tauri::State<'_,Arc<State>>)->Result<serde_json::Value,String>{
+ #[cfg(not(target_os="android"))] {serde_json::to_value(device_sync::disable(&s).await?).map_err(|_|"同步格式錯誤".into())}
+ #[cfg(target_os="android")] {let _=s;tokio::task::spawn_blocking(android_bridge::sync_disable).await.map_err(|_|"同步工作失敗")?}
 }
 #[tauri::command]
 fn android_platform_status()->Result<serde_json::Value,String>{
@@ -886,7 +1021,9 @@ pub fn run(){
     #[cfg(not(target_os="android"))] {None}
    }),
    updating:tokio::sync::Mutex::new(()),action:tokio::sync::Mutex::new(()),
-   login_busy:tokio::sync::Mutex::new(())
+   login_busy:tokio::sync::Mutex::new(()),
+   #[cfg(not(target_os="android"))] sync:Mutex::new(device_sync::Runtime::default()),
+   #[cfg(not(target_os="android"))] sync_io:tokio::sync::Mutex::new(())
   });
   app.manage(state.clone());
   #[cfg(desktop)]
@@ -918,8 +1055,10 @@ pub fn run(){
   }
   #[cfg(not(target_os="android"))]
   tauri::async_runtime::spawn(async move{
+   // Respect paired-device election before any background quota refresh.
+   let _=device_sync::exchange(&state).await;
    // First obtain a fresh quota after restart; never replay old persisted alarms.
-   if token().is_ok(){
+   if token().is_ok()&&device_sync::leader(&state){
     if let Err(e)=refresh_internal(&state,true).await{
      *state.error.lock().unwrap()=Some(e);
     }
@@ -927,6 +1066,7 @@ pub fn run(){
     let _=handle.emit("credits:updated",());
    }
    let mut last_sample=now();
+   let mut last_sync=0;
    loop{
     tokio::time::sleep(Duration::from_secs(2)).await;
     #[cfg(desktop)]
@@ -934,8 +1074,12 @@ pub fn run(){
       let usage=state.usage.lock().unwrap().clone();
       tray_status::refresh(&handle,usage.as_ref());
     }
+    if device_sync::enabled(&state)&&now()-last_sync>=120{
+     last_sync=now();let _=device_sync::exchange(&state).await;
+     let _=handle.emit("credits:updated",());
+    }
     let interval=if state.armed.lock().unwrap().is_some(){120}else{state.settings.lock().unwrap().sampling_minutes.clamp(10,60) as i64*60};
-    if now()-last_sample>=interval{
+    if device_sync::leader(&state)&&now()-last_sample>=interval{
      last_sample=now();
      if token().is_ok(){
       if let Err(e)=refresh_internal(&state,false).await{*state.error.lock().unwrap()=Some(e);}
@@ -946,9 +1090,12 @@ pub fn run(){
        let exhausted=state.usage.lock().unwrap().as_ref().is_some_and(engine::exhausted);
        if exhausted{
         // Disarm before redemption to guarantee one-shot even if response is ambiguous.
-        *state.armed.lock().unwrap()=None;
-        let _=storage::set_meta(&state.db.lock().unwrap(),"banked_armed",None);
-        if let Err(e)=consume(&state,false,Some(id)).await{record(&state,"error",&format!("自動 Banked Reset 未完成: {e}"));}
+        if !device_sync::enabled(&state){
+         *state.armed.lock().unwrap()=None;
+         let _=storage::set_meta(&state.db.lock().unwrap(),"banked_armed",None);
+        }
+        if let Err(e)=consume(&state,false,Some(id),false).await{record(&state,"error",&format!("自動 Banked Reset 未完成: {e}"));}
+        let _=device_sync::exchange(&state).await;
        }
       }
       let _=handle.emit("credits:updated",());
@@ -957,11 +1104,12 @@ pub fn run(){
     #[cfg(not(target_os="android"))]
     let due={
      let mut engine=state.engine.lock().unwrap();
-     if engine.next.as_ref().is_some_and(|e|e.at<=now()){engine.next.take()}else{None}
+     if engine.next.as_ref().is_some_and(|e|e.at<=now())&&device_sync::may_run(&state){engine.next.take()}else{None}
     };
     #[cfg(not(target_os="android"))]
     if let Some(next)=due{
      run_planned(&state,next).await;
+     let _=device_sync::exchange(&state).await;
      let _=handle.emit("credits:updated",());
     }
    }
@@ -987,7 +1135,7 @@ pub fn run(){
  .invoke_handler(tauri::generate_handler![
   get_snapshot,save_settings,login_with_chatgpt,sign_out,refresh,manual_trigger,
   banked_reset,toggle_banked_armed,ntfy_test,native_notify_test,get_local_state,
-  android_platform_status,android_open_system_settings
+  android_platform_status,android_open_system_settings,sync_status,sync_configure,sync_disable
  ])
  .run(tauri::generate_context!()).expect("CodexCredits could not start");
 }

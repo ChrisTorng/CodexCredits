@@ -179,3 +179,15 @@ button.primary{color:#fff;background:var(--blue);border-color:var(--blue)}
 .history-chart{height:var(--history-day-height,160px);min-height:0;touch-action:pan-y!important;overflow:hidden}
 .history-chart canvas,.history-chart>div{touch-action:pan-y!important}
 @media(min-width:940px){.history-charts{min-height:0}}
+
+.version-row{min-height:30px}
+#app-version{font-variant-numeric:tabular-nums;font-size:13px}
+.sync-card #sync-status{margin:3px 0;color:var(--text);font-size:13px}
+#page-settings .sync-card .note{padding:4px 0;font-size:12px;line-height:1.45}
+#sync-form{display:grid;gap:4px;min-width:0}
+#sync-form>label:not(.sync-history){font-size:12px;font-weight:700;color:var(--sub)}
+#sync-form>input{width:100%;min-height:38px;font-size:13px}
+#sync-form .sync-history{display:flex;gap:7px;align-items:flex-start;font-size:12px;line-height:1.45;margin:3px 0}
+.sync-history input{width:16px;height:16px;min-height:16px;flex:0 0 16px;margin:1px 0 0}
+.sync-card .button-row{min-height:38px}
+.sync-feedback[hidden]{display:none}

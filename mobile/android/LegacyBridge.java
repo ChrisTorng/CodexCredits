@@ -94,7 +94,7 @@ public final class LegacyBridge {
         }
     }
 
-    private static JSONObject quotaJson(Scheduler.Snapshot s) throws Exception {
+    static JSONObject quotaJson(Scheduler.Snapshot s) throws Exception {
         if(s.lastCheckMs<=0)return null;
         return new JSONObject()
             .put("five_hour",s.primaryActive?s.primaryUsed:JSONObject.NULL)
@@ -108,11 +108,33 @@ public final class LegacyBridge {
             .put("checked_at",java.time.Instant.ofEpochMilli(s.lastCheckMs).toString());
     }
 
+    @Keep public static String syncStatus(Context c){return DeviceSync.status(c);}
+    @Keep public static String syncConfigure(Context c,String payload){return DeviceSync.configure(c,payload);}
+    @Keep public static String syncDisable(Context c){return DeviceSync.disable(c);}
+    @Keep public static String nativeTrigger(Context c){
+        try{
+            CodexClient cli=new CodexClient(c);
+            cli.triggerMinimal(true);
+            Thread.sleep(2000L);
+            CodexClient.Quota q=cli.getQuota();
+            Scheduler.observeForegroundQuota(c,cli,q);
+            DeviceSync.afterSample(c);
+            boolean confirmed=Scheduler.snapshot(c).primaryConfirmed;
+            return new JSONObject().put("ok",true).put("outcome",confirmed?"started":"pending").toString();
+        }catch(Exception e){
+            try{return new JSONObject().put("ok",false).put("error",authFailure(e)).toString();}
+            catch(Exception ignored){return "{}";}
+        }
+    }
+
     @Keep
     public static String nativeUsage(Context c){
         try {
             CodexClient cli=new CodexClient(c);
-            Scheduler.observeForegroundQuota(c,cli,cli.getQuota());
+            if(!DeviceSync.follower(c)){
+                Scheduler.observeForegroundQuota(c,cli,cli.getQuota());
+                DeviceSync.afterSample(c);
+            }
             JSONObject result=quotaJson(Scheduler.snapshot(c));
             return result.toString();
         }catch(Exception e){
@@ -124,6 +146,10 @@ public final class LegacyBridge {
     @Keep
     public static String nativeCredits(Context c){
         try {
+            if(DeviceSync.follower(c)){
+                JSONObject cached=Scheduler.syncCredits(c);
+                if(cached!=null)return cached.toString();
+            }
             CodexClient.ResetCredits credits=new CodexClient(c).getResetCredits();
             JSONArray available=new JSONArray();
             for(CodexClient.ResetCredit credit:credits.available){
@@ -163,6 +189,7 @@ public final class LegacyBridge {
             secure.put("access_token",value.getString("access_token"));
             if(value.has("refresh_token")&&!value.isNull("refresh_token"))
                 secure.put("refresh_token",value.getString("refresh_token"));
+            DeviceSync.accountChanged(c,value.getString("account_id"));
             secure.put("account_id",value.getString("account_id"));
             secure.put("expires_at_ms",Long.toString(value.getLong("expires_at")*1000L));
             // A first-time login may happen after MainActivity.onCreate. Without this,
@@ -175,6 +202,7 @@ public final class LegacyBridge {
     public static String clearAuth(Context c){
         try{
             SecureStore s=new SecureStore(c);
+            DeviceSync.accountChanged(c,"");
             for(String key:new String[]{"access_token","refresh_token","account_id","expires_at_ms"})
                 s.put(key,null);
             Scheduler.cancelArmedBankedReset(c);
@@ -241,7 +269,7 @@ public final class LegacyBridge {
             return "ok";
         }catch(Exception ex){throw new IllegalStateException("Legacy scheduler synchronization failed",ex);}
     }
-    private static JSONArray convertRules(JSONArray rules){
+    static JSONArray convertRules(JSONArray rules){
         JSONArray out=new JSONArray();
         if(rules==null)return out;
         for(int i=0;i<rules.length();i++){
@@ -281,6 +309,7 @@ public final class LegacyBridge {
                 .put("sampling_job_pending",Scheduler.samplingJobPending(c))
                 .put("backup_job_pending",Scheduler.backupJobPending(c))
                 .put("usage",new CodexClient(c).signedIn()?quotaJson(Scheduler.snapshot(c)):JSONObject.NULL)
+                .put("sync_plan",DeviceSync.enabled(c)?Scheduler.syncScheduler(c).optJSONObject("plan"):JSONObject.NULL)
                 .put("battery_exempt",exempt)
                 .put("next_alarm_ms",Scheduler.next(c))
                 .put("next_alarm_reason",Scheduler.nextReason(c))

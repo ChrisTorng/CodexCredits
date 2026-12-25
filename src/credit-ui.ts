@@ -23,7 +23,7 @@ export function bankedQuotaLabel(value:number|null):string{
 export const HOUR=3600000,DAY=24*HOUR;
 export function activeCreditsByExpiry<T extends CreditExpiry>(items:readonly T[],now=Date.now()):T[]{
  return items.filter(c=>Number.isFinite(Date.parse(c.expires_at))&&Date.parse(c.expires_at)>now)
-  .sort((a,b)=>Date.parse(a.expires_at)-Date.parse(b.expires_at));
+  .sort((a,b)=>Date.parse(a.expires_at)-Date.parse(b.expires_at)||(a.id<b.id?-1:a.id>b.id?1:0));
 }
 export function nearestCredit<T extends CreditExpiry>(items:readonly T[],now=Date.now()):T|undefined{
  return activeCreditsByExpiry(items,now)[0];

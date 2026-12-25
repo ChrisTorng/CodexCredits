@@ -42,4 +42,13 @@ final class ScheduleDelivery {
         }
         return -1;
     }
+
+    // Sync is advisory. A live desktop receives one opportunity to execute the
+    // same scheduled event; a fallback wake is never postponed a second time.
+    static boolean desktopGrace(boolean paired,boolean desktopLive,long event,long deferredEvent){
+        return paired&&desktopLive&&event!=deferredEvent;
+    }
+    static int samplingInterval(boolean desktopLive,boolean armed,int ordinaryMinutes){
+        return desktopLive?15:(armed?2:Math.max(10,ordinaryMinutes));
+    }
 }
