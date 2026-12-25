@@ -191,3 +191,9 @@ button.primary{color:#fff;background:var(--blue);border-color:var(--blue)}
 .sync-history input{width:16px;height:16px;min-height:16px;flex:0 0 16px;margin:1px 0 0}
 .sync-card .button-row{min-height:38px}
 .sync-feedback[hidden]{display:none}
+
+.sync-card .sync-title{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.sync-card .sync-title h2{margin:0}
+#sync-details[hidden],#sync-form [hidden],#sync-hint[hidden]{display:none!important}
+.sync-card #sync-status{line-height:1.35;margin:2px 0}
+#sync-details{margin-top:6px}

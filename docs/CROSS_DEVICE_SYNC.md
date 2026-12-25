@@ -1,6 +1,6 @@
 # Optional Android ↔ Windows sync
 
-Pair installations signed into the same ChatGPT account. Local SQLite remains
+The owner-controlled service accepts the same pairing code for multiple ChatGPT accounts. Installations using the same verified account share one room; different accounts derive separate room and encryption keys. Local SQLite remains
 usable without the coordinator. The dedicated HTTPS Worker stores only
 encrypted snapshots and incremental history, not ChatGPT OAuth credentials.
 
@@ -16,7 +16,7 @@ repository.
 In Settings, enter the same HTTPS endpoint and pairing code on both devices.
 Pair the device that already has the desired schedule first. Existing history
 can be explicitly included; otherwise only new records are synchronized.
-Keep account history separate when changing ChatGPT accounts. The code is
+Only upload existing local history when it belongs to the current account. A shared code grants access to the owner-controlled service; do not publish it. The code is
 stored using the platform's secure credential storage. Signing out or disabling
 sync stops the local pairing; rotating the Worker secret revokes its access.
 

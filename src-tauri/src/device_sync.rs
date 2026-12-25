@@ -68,7 +68,12 @@ pub fn enabled(s:&State)->bool{config(s).is_some()}
 pub fn status(s:&State)->Status{
     let cfg=config(s);
     let mut st=s.sync.lock().unwrap().status.clone();
-    if let Some(c)=cfg {st.enabled=true;st.endpoint=c.endpoint;st.paired=true;if st.role=="disabled"{st.role="offline".into()}}
+    if let Some(c)=cfg {
+        st.enabled=true;st.endpoint=c.endpoint;
+        st.paired=oauth::local_account_id().ok().is_some_and(|account|c.account_tag==account_tag(&account));
+        if !st.paired {st.role="offline".into();st.leader=None;st.updated_at=None;st.error=None;}
+        else if st.role=="disabled"{st.role="offline".into()}
+    }
     else{st=Status::default()}
     st
 }
@@ -170,6 +175,12 @@ pub fn event(s:&State,kind:&str,label:&str)->bool {
     })();
     saved.is_ok()
 }
+fn tag_legacy_history(db:&Connection,owner:&str)->Result<(),String>{
+    let tx=db.unchecked_transaction().map_err(|_|"歷程交易失敗")?;
+    tx.execute("INSERT OR IGNORE INTO sync_provenance(kind,rowid_value,room,imported) SELECT 'sample',id,?1,0 FROM samples",params![owner]).map_err(|_|"歷程帳號索引失敗")?;
+    tx.execute("INSERT OR IGNORE INTO sync_provenance(kind,rowid_value,room,imported) SELECT 'event',id,?1,0 FROM events",params![owner]).map_err(|_|"歷程帳號索引失敗")?;
+    tx.commit().map_err(|_|"歷程交易失敗".into())
+}
 fn history(db:&Connection,c:&Config,k:&Keys)->Result<(),String>{
     let tx=db.unchecked_transaction().map_err(|_|"歷程交易失敗")?;
     // Legacy rows can be included only by the explicit account confirmation.
@@ -208,8 +219,12 @@ pub async fn configure(s:&State,endpoint:String,code:String,include_history:bool
     let account=access.account_id.as_deref().filter(|v|!v.is_empty()).ok_or("登入帳號無法確認")?;
     let k=Keys::derive(account,&code);
     let old=config(s);
-    if old.as_ref().is_some_and(|v|v.room!=k.room||v.endpoint!=endpoint){return Err("請先停用原同步，再重新配對".into())}
-    let c=Config {endpoint,room:k.room.clone(),account_tag:account_tag(account),device:old.map(|v|v.device).unwrap_or_else(||uuid::Uuid::new_v4().to_string())};
+    let previous_tag=old.as_ref().map(|v|v.account_tag.clone()).filter(|v|!v.is_empty());
+    let tag=account_tag(account);
+    // A different verified login may reuse the same service code, but never
+    // the previous room, device identity, or history provenance.
+    if old.as_ref().is_some_and(|v|v.account_tag==tag&&(v.room!=k.room||v.endpoint!=endpoint)){return Err("請先停用原同步，再重新配對".into())}
+    let c=Config {endpoint,room:k.room.clone(),account_tag:tag,device:old.filter(|v|v.room==k.room).map(|v|v.device).unwrap_or_else(||uuid::Uuid::new_v4().to_string())};
     // Validate relay/secret before changing any persisted settings.
     let response=post(&c,&k,"exchange",json!({"after":0,"records":[]})).await?;
     if !response["cursor"].is_i64(){return Err("同步伺服器回應不正確".into())}
@@ -217,6 +232,9 @@ pub async fn configure(s:&State,endpoint:String,code:String,include_history:bool
     {
       let db=s.db.lock().unwrap();
       setup_db(&db)?;
+      // Existing unscoped rows are never reassigned to a later account.
+      let owner=previous_tag.as_deref().unwrap_or(&c.account_tag);
+      tag_legacy_history(&db,owner)?;
       if include_history {history(&db,&c,&k)?;}
       storage::save_cached(&db,META,&c)?;
     }
@@ -443,6 +461,17 @@ mod tests{
         history(&db,&c,&k).unwrap();
         assert_eq!(db.query_row("SELECT count(*) FROM sync_outbox",[],|r|r.get::<_,i64>(0)).unwrap(),1);
         history(&db,&c,&k).unwrap();assert_eq!(db.query_row("SELECT count(*) FROM sync_outbox",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    }
+    #[test]fn same_code_different_account_does_not_export_previous_legacy_history(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);INSERT INTO samples(at,five_hour) VALUES('2026-12-20T00:00:00Z',12);").unwrap();
+        setup_db(&db).unwrap();
+        tag_legacy_history(&db,&account_tag("one")).unwrap();
+        let k=Keys::derive("two",&"ab".repeat(32));
+        let c=Config{endpoint:"https://example.com".into(),room:k.room.clone(),device:"desktop2".into(),account_tag:account_tag("two")};
+        tag_legacy_history(&db,&c.account_tag).unwrap();
+        history(&db,&c,&k).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM sync_outbox",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     }
     #[test]fn urls_reject_cleartext_or_credentials(){
         assert!(checked_url("http://example.com").is_err());assert!(checked_url("https://u:p@example.com/").is_err());assert!(checked_url("https://example.com?secret=x").is_err());

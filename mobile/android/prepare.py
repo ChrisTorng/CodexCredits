@@ -25,7 +25,7 @@ for name in names:
     text=source.read_text(encoding="utf-8")
     text=text.replace("Codex Tools","Codex Credits").replace(
         "Codex-Tools/0.1 (+https://github.com/ChrisTorng/android-codex-tools)",
-        "CodexCredits/2.0.35 (+https://github.com/ChrisTorng/CodexCredits)")
+        "CodexCredits/2.0.36 (+https://github.com/ChrisTorng/CodexCredits)")
     if name=="Scheduler":
         # Add the Banked Reset monitor hook to the staged copy.
         marker="            e.apply();\n            UsageHistory.recordSnapshot(c,snapshot(c));"

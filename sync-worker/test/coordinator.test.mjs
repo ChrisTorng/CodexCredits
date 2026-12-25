@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import { Coordinator } from '../coordinator.mjs';
 import { parseRequest, authorized, limitedJson, ProtocolError } from '../protocol.mjs';
 
@@ -156,7 +157,11 @@ test('Worker HTTP authentication denies admission before looking up rooms; authe
   const {default: worker}=await import('../routes.mjs');
   let calls = 0;
   const rooms = new Map();
-  const env = {SYNC_AUTH:id(42),COORDINATOR:{getByName(room) {
+  const code = 'ab'.repeat(32);
+  const sha = (text) => createHash('sha256').update(text).digest('hex');
+  const auth = sha('CodexCredits sync v1 auth\0'+code);
+  const room = account => sha('CodexCredits sync v1 room\0'+account+'\0'+code);
+  const env = {SYNC_AUTH:auth,COORDINATOR:{getByName(room) {
     calls++;
     if (!rooms.has(room)) rooms.set(room,new Coordinator(storage()));
     const c=rooms.get(room);
@@ -166,17 +171,26 @@ test('Worker HTTP authentication denies admission before looking up rooms; authe
     method:'POST',headers:{'content-type':'application/json',...(auth?{'authorization':'Bearer '+auth}:{})},
     body:JSON.stringify(req)
   }),env);
-  const r1={...desktop,after:0,records:[record(1)]};
+  const r1={...desktop,room:room('account-a'),after:0,records:[record(1)]};
   assert.equal((await invoke(r1,undefined)).status,401);
   assert.equal((await invoke(r1,id(41))).status,401);
   assert.equal(calls,0);
-  assert.equal((await invoke({...r1,room:'not-opaque'},id(42))).status,400);
+  assert.equal((await invoke({...r1,room:'not-opaque'},auth)).status,400);
   assert.equal(calls,0);
-  const accepted=await invoke(r1,id(42));
+  const accepted=await invoke(r1,auth);
   assert.equal(accepted.status,200);
   assert.equal(accepted.headers.get('cache-control'),'no-store');
   assert.equal((await accepted.json()).records.length,1);
-  const remote=await invoke({...phone,room:id(2),after:0,records:[]},id(42));
-  assert.deepEqual((await remote.json()).records,[]);
+  const same=await invoke({...phone,room:room('account-a'),after:0,records:[]},auth);
+  const shared=await same.json();
+  assert.equal(shared.records.length,1);
+  assert.equal(shared.leader.platform,'desktop');
+  assert.equal(shared.is_leader,false);
+  const remote=await invoke({...phone,room:room('account-b'),after:0,records:[]},auth);
+  const separate=await remote.json();
+  assert.deepEqual(separate.records,[]);
+  assert.equal(separate.snapshot,null);
+  assert.equal(separate.action,null);
+  assert.equal(separate.is_leader,true);
   assert.equal(rooms.size,2);
 });

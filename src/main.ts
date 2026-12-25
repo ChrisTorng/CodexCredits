@@ -65,13 +65,13 @@ app.innerHTML=[
 '<div class="button-row"><button class="action" id="login">登入</button><button class="action" id="logout">登出</button></div>',
 '<div class="setting-row"><label for="theme">主題</label><select id="theme"><option value="system">跟隨系統</option><option value="light">淺色</option><option value="dark">深色</option></select></div>',
 '<div class="setting-row"><label for="sample">採樣間隔</label><select id="sample"><option value="10">10 分鐘</option><option value="15">15 分鐘</option><option value="30">30 分鐘</option><option value="60">60 分鐘</option></select></div>',
- '<section class="card compact sync-card"><h2>跨裝置同步（選用）</h2><p id="sync-status" role="status" aria-live="polite">正在確認設定…</p>',
-'<p class="note">同一 ChatGPT 帳號登入，並在各裝置使用同一同步服務與配對碼。請先配對已有排程設定的裝置（例如手機）；配對後會同步目前主要裝置的排程，請在主要裝置調整設定。電腦優先更新及執行排程；手機保留排程喚醒，等待約 1–2 分鐘後重新查詢官方用量，必要時接手。雲端同步不可用時，各裝置仍依原排程及最新官方用量判斷。Banked Reset 只會嘗試同一指定額度，不會因失敗改用下一筆。不傳送 ChatGPT 登入憑證。</p>',
-'<form id="sync-form" autocomplete="off"><label for="sync-endpoint">同步服務 HTTPS 網址</label><input id="sync-endpoint" type="url" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="512" placeholder="https://…" required>',
-'<label for="sync-code">配對碼（64 位十六進位字元）</label><input id="sync-code" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none" maxlength="64" placeholder="輸入配對碼" required>',
-'<label class="sync-history"><input type="checkbox" id="sync-history">我確認既有本機歷程屬於目前登入帳號，同意一併上傳（預設不選；配對後新增歷程會同步）。</label>',
+ '<section class="card compact sync-card"><div class="card-title sync-title"><h2>跨裝置同步</h2><button id="sync-toggle" class="small" type="button" aria-expanded="false" aria-controls="sync-details">設定</button></div><p id="sync-status" role="status" aria-live="polite">確認中…</p>',
+'<div id="sync-details" hidden><p class="note" id="sync-hint">同帳號同步，不同帳號資料分開。先配對已有排程的裝置。</p>',
+'<form id="sync-form" autocomplete="off"><label for="sync-endpoint">同步網址</label><input id="sync-endpoint" type="url" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="512" placeholder="https://…" required>',
+'<label for="sync-code">配對碼</label><input id="sync-code" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none" maxlength="64" placeholder="64 位十六進位字元" required>',
+'<label class="sync-history"><input type="checkbox" id="sync-history">同步此帳號的既有歷程</label>',
 '<div class="button-row"><button class="primary" id="sync-pair" type="submit" disabled>配對</button><button id="sync-recheck" type="button">重新檢查</button><button id="sync-disable" type="button" disabled>停用同步</button></div></form>',
-'<p class="note sync-feedback" id="sync-feedback" role="status" aria-live="polite" hidden></p></section>',
+'<p class="note sync-feedback" id="sync-feedback" role="status" aria-live="polite" hidden></p></div></section>',
 '<h3>通知</h3><div class="button-row"><label class="notification-switch"><input type="checkbox" id="native-toggle">啟用通知</label><button id="native-permission" class="small" hidden>允許權限</button></div>',
 '<h3>ntfy（選用，預設關閉）</h3><input id="ntfy" type="url" spellcheck="false" placeholder="未設定，按「建立」產生隨機專屬網址">',
 '<div class="button-row ntfy-actions"><button id="ntfy-new">建立</button><button id="ntfy-test">測試</button><button id="ntfy-copy">複製</button><button id="ntfy-save">儲存</button></div>',
@@ -134,6 +134,7 @@ let snapshot:Snapshot|null=null;
 let syncStatus:SyncStatus|null=null;
 let syncStatusUnavailable=false,syncBusy=false,syncLoading=false,syncRevision=0;
 let runtimeVersion=false,syncMessage="";
+let syncExpanded:boolean|null=null;
 const syncEndpoint=$("sync-endpoint") as HTMLInputElement;
 const syncCode=$("sync-code") as HTMLInputElement;
 const syncHistory=$("sync-history") as HTMLInputElement;
@@ -162,17 +163,27 @@ function renderSync(){
  const details:string[]=[];
  if(syncStatusUnavailable){
   details.push("無法取得同步狀態");
-  if(paired)details.push("協調狀態未確認 · 依原排程及官方用量判斷");
- }else if(!s){details.push("正在確認設定…");}
+  if(paired)details.push("保留本機排程");
+ }else if(!s){details.push("確認中…");}
  else if(!s.enabled){details.push("未啟用 · 僅本機");}
  else if(!s.paired){details.push("未完成配對");}
- else if(s.role==="offline"||s.error){details.push("同步異常／離線 · 依原排程及官方用量判斷");}
- else if(s.role==="leader"){details.push("本機優先更新及排程 · "+platform(s.leader));}
- else if(s.role==="follower"){details.push("待命 · 由"+platform(s.leader)+"優先更新及排程，本機保留備援");}
- else{details.push("已啟用 · 尚未確認優先裝置");}
+ else if(s.role==="offline"||s.error){details.push("同步離線 · 本機排程仍有效");}
+ else if(s.role==="leader"){details.push("本機優先 · "+platform(s.leader));}
+ else if(s.role==="follower"){details.push("備援 · "+platform(s.leader)+"優先");}
+ else{details.push("已啟用 · 尚未確認主控");}
  if(s?.enabled&&s.paired)details.push("最近同步："+(s.updated_at?fdate(new Date(s.updated_at*1000).toISOString()):"尚無紀錄"));
  if(!signed)details.push("請先登入 ChatGPT");
- $("sync-status").textContent=details.join("\n");
+ $("sync-status").textContent=details.join(" · ");
+ const expanded=syncExpanded??(!!s&&!paired&&signed);
+ $("sync-details").hidden=!expanded;
+ $("sync-toggle").setAttribute("aria-expanded",String(expanded));
+ $("sync-toggle").textContent=expanded?"收合":"設定";
+ $("sync-hint").hidden=paired;
+ $("sync-code").hidden=paired;
+ document.querySelector<HTMLElement>('label[for="sync-code"]')!.hidden=paired;
+ syncHistory.closest("label")!.hidden=paired;
+ $("sync-pair").hidden=paired;
+ $("sync-disable").hidden=!s?.enabled;
  const planEditable=syncPlanEditable();
  $("sync-plan-note").hidden=planEditable;
  $("sync-plan-note").textContent=planEditable?"":"本機目前為備援，排程設定請在主要裝置（"+platform(s?.leader??null)+"）調整。";
@@ -206,6 +217,12 @@ async function refreshSyncStatus(){
   if(revision===syncRevision)syncStatusUnavailable=true;
  }finally{syncLoading=false;renderSync();}
 }
+$("sync-toggle").onclick=()=>{
+ const wasExpanded=$("sync-toggle").getAttribute("aria-expanded")==="true";
+ syncExpanded=!wasExpanded;
+ if(wasExpanded){syncCode.value="";syncHistory.checked=false;syncMessage="";}
+ renderSync();
+};
 $("sync-recheck").onclick=()=>{syncMessage="";void refreshSyncStatus();};
 ($("sync-form") as HTMLFormElement).onsubmit=async e=>{
  e.preventDefault();
@@ -225,7 +242,9 @@ $("sync-recheck").onclick=()=>{syncMessage="";void refreshSyncStatus();};
  try{
   syncStatus=await invoke<SyncStatus>("sync_configure",{endpoint:endpoint.toString(),code,includeHistory});
   syncStatusUnavailable=false;
-  syncMessage=syncStatus.paired?"配對完成。":"尚未完成配對，請重新確認同步服務與配對碼。";
+  if(syncStatus.paired&&!syncStatus.error&&syncStatus.role!=="offline"){
+   syncExpanded=false;syncMessage="";
+  }else{syncMessage="配對未完成，請檢查網路與配對碼。";}
  }catch{syncMessage="配對失敗，請檢查網路、登入帳號、同步服務與配對碼後重試。";}
  finally{syncBusy=false;renderSync();void refreshSyncStatus();}
 };
@@ -236,7 +255,7 @@ $("sync-disable").onclick=async()=>{
  try{
   syncStatus=await invoke<SyncStatus>("sync_disable");
   syncStatusUnavailable=false;
-  syncMessage="已停用本機同步。";
+  syncExpanded=true;syncMessage="已停用。";
  }catch{syncMessage="停用失敗，請重新確認同步狀態後再試。";}
  finally{syncCode.value="";syncHistory.checked=false;syncBusy=false;renderSync();void refreshSyncStatus();}
 };
@@ -396,7 +415,7 @@ function showPage(name:string){
  const group=name==="status"||name==="history"?"usage":"planning";
  const pages=wideLayout.matches?(group==="usage"?["status","history"]:["schedule","settings"]):[name];
  if(pages.includes("settings")){void refreshNotificationPermission();void checkAlarmPolicy();}
- else{syncCode.value="";syncHistory.checked=false;}
+ else{syncCode.value="";syncHistory.checked=false;syncExpanded=null;syncMessage="";}
  if(pages.includes("settings")||pages.includes("schedule"))void refreshSyncStatus();
  for(const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".tab"))){
   const selected=btn.dataset.group?btn.dataset.group===group:btn.dataset.tab===name;

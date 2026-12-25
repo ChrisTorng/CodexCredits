@@ -26,6 +26,7 @@ import okhttp3.*;
 final class DeviceSync {
     private static final String CONFIG="device_sync_v1";
     private static final String PREFS="device_sync_state_v1";
+    private static final String HISTORY_SCOPE="device_sync_history_scope_v1";
     private static final long FOLLOWER_INTERVAL=15*60_000L;
     private static final OkHttpClient HTTP=new OkHttpClient.Builder()
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
@@ -48,6 +49,20 @@ final class DeviceSync {
         return MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
     }
     private static String hex(byte[] b){StringBuilder out=new StringBuilder();for(byte v:b)out.append(String.format(java.util.Locale.ROOT,"%02x",v&255));return out.toString();}
+    // The relay can serve multiple accounts with one code. Never upload
+    // retained history from a previous known account into another room.
+    private static long bindHistoryScope(Context c,String account)throws Exception{
+        SharedPreferences scope=c.getSharedPreferences(HISTORY_SCOPE,Context.MODE_PRIVATE);
+        String tag=hex(digest("CodexCredits local owner v1\0"+account));
+        String old=scope.getString("owner","");
+        long since=scope.getLong("since",0);
+        if(!tag.equals(old)){
+            if(!old.isEmpty())since=System.currentTimeMillis();
+            if(!scope.edit().putString("owner",tag).putLong("since",since).commit())
+                throw new IllegalStateException("歷程帳號儲存失敗");
+        }
+        return since;
+    }
     private static String auth(JSONObject c)throws Exception{return hex(digest("CodexCredits sync v1 auth\0"+c.getString("code")));}
     private static String room(JSONObject c)throws Exception{return hex(digest("CodexCredits sync v1 room\0"+c.getString("account")+"\0"+c.getString("code")));}
     private static byte[] key(JSONObject c)throws Exception{return digest("CodexCredits sync v1 data\0"+c.getString("account")+"\0"+c.getString("code"));}
@@ -95,8 +110,12 @@ final class DeviceSync {
             JSONObject old=cfg(ctx);
             String device=old!=null&&account.equals(old.optString("account"))?old.getString("device"):UUID.randomUUID().toString();
             JSONObject config=new JSONObject().put("account",account).put("endpoint",endpoint).put("code",code).put("device",device);
+            // Check the shared service before replacing a saved pairing.
+            post(config,"/v1/exchange",new JSONObject().put("after",0).put("records",new JSONArray()));
+            long since=bindHistoryScope(ctx,account);
             new SecureStore(ctx).put(CONFIG,config.toString());
-            prefs(ctx).edit().clear().putBoolean("enabled",true).putLong("paired_at",System.currentTimeMillis()).putLong("upload_from",arg.optBoolean("includeHistory",false)?0:System.currentTimeMillis()).commit();
+            prefs(ctx).edit().clear().putBoolean("enabled",true).putLong("paired_at",System.currentTimeMillis())
+                .putLong("upload_from",arg.optBoolean("includeHistory",false)?since:System.currentTimeMillis()).commit();
             exchange(ctx,false);
             Scheduler.scheduleQuotaSampling(ctx);
         }catch(Exception e){error(ctx,e);}
@@ -109,6 +128,11 @@ final class DeviceSync {
     }
     static synchronized void accountChanged(Context c,String newAccount){
         JSONObject config=cfg(c);
+        try{
+            String previous=new SecureStore(c).get("account_id");
+            if(previous!=null&&!previous.isEmpty())bindHistoryScope(c,previous);
+            if(newAccount!=null&&!newAccount.isEmpty())bindHistoryScope(c,newAccount);
+        }catch(Exception e){error(c,e);}
         if(config!=null&&!config.optString("account").equals(newAccount)){
             try{new SecureStore(c).put(CONFIG,null);prefs(c).edit().clear().commit();}
             catch(Exception e){error(c,e);}
@@ -159,8 +183,8 @@ final class DeviceSync {
     }
     private static synchronized boolean exchange(Context c,boolean publish) throws Exception{
         JSONObject config=checked(c);SharedPreferences p=prefs(c);
-        long after=p.getLong("cursor",0),from=p.getLong("upload_from",Long.MAX_VALUE);
-        long watermark=p.getLong("upload_watermark",from);
+        long after=p.getLong("cursor",0),from=Math.max(p.getLong("upload_from",Long.MAX_VALUE),bindHistoryScope(c,config.getString("account")));
+        long watermark=Math.max(p.getLong("upload_watermark",from),from);
         Set<String> sent=new HashSet<>(p.getStringSet("sent",new HashSet<>()));
         List<JSONObject> local=new ArrayList<>();
         // Parse native retained history only after actual local writes; only

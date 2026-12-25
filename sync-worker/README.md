@@ -30,8 +30,7 @@ Wrangler CLI, from this directory, with the correct account selected:
 
 There is no general-purpose public sync service or public signup. This is a
 single-owner deployment, not a multi-tenant identity provider: all clients
-holding the Worker secret are trusted. A second user should deploy their own
-Worker. Rotating the Worker secret revokes old clients' access; ciphertext
+holding the Worker secret are trusted. The owner can use the same private code for several ChatGPT accounts: the clients derive distinct encrypted rooms from the verified account. Unrelated users should deploy their own Worker. Rotating the Worker secret revokes old clients' access; ciphertext
 remains encrypted with the separate client pairing key.
 
 ## Protocol
