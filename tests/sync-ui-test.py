@@ -3,6 +3,7 @@ Run after building the frontend: python tests/sync-ui-test.py.
 No real cloud requests, credentials, or quota actions are performed.
 """
 from functools import partial
+import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -26,6 +27,13 @@ MOCK = r"""
  const snapshot={settings,usage:{five_hour:2,weekly:18,five_reset:new Date(now+3600000).toISOString(),weekly_reset:new Date(now+86400000).toISOString(),primary_confirmed:true,plan:'Plus',allowed:true,limit_reached:false,checked_at:new Date(now).toISOString()},credits:null,global:null,armed:false,ntfy_status:'',next:null,error:null,signed_in:true};
  const disabled=()=>({enabled:false,paired:false,endpoint:null,role:'disabled',leader:null,updated_at:null,error:null,version:'9.8.7'});
  window.mockStatus=disabled();
+ const iso=t=>new Date(t).toISOString();
+ const sample=(when,five)=>({at:iso(when),five_hour:five,weekly:18,five_reset:snapshot.usage.five_reset,weekly_reset:snapshot.usage.weekly_reset});
+ const history=[sample(now-20*60_000,1),sample(now-10*60_000,2)];
+ const peerSample=sample(now-5*60_000,3);
+ window.mockMerged=false;
+ window.mockQuotaFail=false;
+
  window.mockBankedId=null;
  window.mockArmId=null;
  window.mockBankedFixture=()=>{
@@ -46,14 +54,19 @@ MOCK = r"""
   invoke:async(cmd,args)=>{
    mockCalls.push(cmd);
    if(cmd==='plugin:app|version')return '9.9.9';
-   if(cmd==='get_local_state')return {snapshot,history:[],events:[]};
-   if(cmd==='get_snapshot'||cmd==='refresh')return snapshot;
-   if(cmd==='sync_status')return mockStatus;
+   if(cmd==='get_local_state')return {snapshot,history,events:[]};
+   if(cmd==='get_snapshot')return snapshot;
+   if(cmd==='refresh'){
+    if(mockStatus.paired&&!mockMerged){history.push(peerSample);mockMerged=true;}
+    if(mockQuotaFail)throw new Error("mock official quota error");
+    return snapshot;
+   }
+   if(cmd==='sync_status'||cmd==='sync_now')return mockStatus;
    if(cmd==='sync_configure'){
     mockPairCount++;mockIncludedHistory=args.includeHistory;
     mockCodeValid=/^[0-9a-f]{64}$/.test(args.code)&&args.endpoint==='https://sync.example.test/';
     if(mockPairFail)throw new Error('transport leaked mock code: '+args.code);
-    mockStatus={enabled:true,paired:true,endpoint:args.endpoint,role:android?'follower':'leader',leader:'desktop',updated_at:Math.floor(Date.now()/1000),error:null,version:'9.8.7'};
+    mockStatus={enabled:true,paired:true,endpoint:args.endpoint,role:android?'follower':'leader',leader:'desktop',updated_at:Math.floor(Date.now()/1000),leader_expires_at:Math.floor(Date.now()/1000)+120,history_complete:true,has_more:false,backlog:0,uploaded:2,downloaded:1,error:null,version:'9.8.7'};
     return mockStatus;
    }
    if(cmd==='sync_disable'){mockStatus=disabled();return mockStatus;}
@@ -73,7 +86,7 @@ MOCK = r"""
 """
 try:
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = pw.chromium.launch(**({"executable_path": os.environ["TEST_CHROMIUM_PATH"]} if os.environ.get("TEST_CHROMIUM_PATH") else {}))
         for android in (False, True):
             kwargs = {"viewport": {"width": 360 if android else 1280, "height": 800}}
             if android:
@@ -113,7 +126,8 @@ try:
             page.evaluate("mockPairFail=false")
             page.locator("#sync-code").fill("A"*64)
             page.locator("#sync-pair").click()
-            expect(page.locator("#sync-status")).to_contain_text("備援" if android else "本機優先")
+            expect(page.locator("#sync-status")).to_contain_text("主控：電腦（另一裝置）" if android else "主控：電腦（本機）")
+            expect(page.locator("#sync-status")).to_contain_text("本機同步完成")
             expect(page.locator("#sync-status")).to_contain_text("電腦")
             expect(page.locator("#sync-status")).to_contain_text("最近同步")
             expect(page.locator("#sync-code")).to_have_value("")
@@ -129,7 +143,14 @@ try:
             if android:
                 page.evaluate("Object.assign(mockStatus,{role:'leader',leader:'android'})")
                 page.locator("#sync-recheck").click()
-                expect(page.locator("#sync-status")).to_contain_text("本機優先 · 手機")
+                expect(page.locator("#sync-status")).to_contain_text("主控：手機（本機）")
+            page.evaluate("Object.assign(mockStatus,{leader_expires_at:Math.floor(Date.now()/1000)-1})")
+            page.locator("#sync-recheck").click()
+            expect(page.locator("#sync-status")).to_contain_text("主控待確認")
+            assert "本機同步完成" not in page.locator("#sync-status").inner_text()
+            page.evaluate("Object.assign(mockStatus,{leader_expires_at:Math.floor(Date.now()/1000)+120,has_more:true,backlog:24,history_complete:false})")
+            page.locator("#sync-recheck").click()
+            expect(page.locator("#sync-status")).to_contain_text("待傳 24 筆")
             page.evaluate("Object.assign(mockStatus,{role:'offline',leader:null,error:'mock private transport error'})")
             page.locator("#sync-recheck").click()
             expect(page.locator("#sync-status")).to_contain_text("本機排程仍有效")
@@ -155,10 +176,39 @@ try:
             if page.locator("#sync-toggle").get_attribute("aria-expanded")=="false":
                 page.locator("#sync-toggle").click()
             page.locator("#sync-recheck").click()
-            expect(page.locator("#sync-status")).to_contain_text("本機優先")
+            expect(page.locator("#sync-status")).to_contain_text("（本機）")
             page.locator('[data-tab="status"]' if android else '[data-group="usage"]').click()
+            expect(page.locator("#home-sync-status")).to_contain_text("主控："+("手機" if android else "電腦")+"（本機）")
+            # Both refresh buttons run one official+relay refresh, reload the union
+            # and confirm the coordinator state. No second network exchange.
+            expect(page.locator("#top-refresh")).to_have_attribute("aria-label","更新狀態")
+            expect(page.locator("#check")).to_have_text("更新狀態")
+            before=page.evaluate("mockCalls.length")
             page.locator("#top-refresh").click()
+            page.wait_for_function("(before)=>mockCalls.slice(before).includes('refresh') && mockCalls.slice(before).includes('get_local_state')",arg=before)
+            expect(page.locator("#top-refresh")).to_be_enabled()
+            assert page.evaluate("mockMerged") is True
+            assert page.evaluate("(before)=>mockCalls.slice(before).filter(x=>x==='refresh').length",arg=before)==1
+            assert not page.evaluate("(before)=>mockCalls.slice(before).includes('sync_now')",arg=before)
+            page.evaluate("mockQuotaFail=true")
+            before=page.evaluate("mockCalls.length")
+            page.locator("#check").click()
+            expect(page.locator("#check")).to_be_enabled()
+            assert page.evaluate("(before)=>mockCalls.slice(before).includes('get_local_state') && mockCalls.slice(before).includes('sync_status')",arg=before)
+            page.evaluate("mockQuotaFail=false")
             expect(page.locator("#reset-action")).to_be_visible()
+            chart=page.locator("#primary-chart canvas").first
+            box=chart.bounding_box()
+            # Select a real sample near the right side of the active 5h window.
+            if android:
+                chart.tap(position={"x":int(box["width"]*.78),"y":int(box["height"]*.4)})
+            else:
+                chart.hover(position={"x":int(box["width"]*.78),"y":int(box["height"]*.4)})
+            expect(page.locator("#primary-chart-readout")).to_contain_text("實際")
+            readout=page.locator("#primary-chart-readout").bounding_box()
+            assert readout["y"]>=box["y"]+box["height"]-1
+            # A real tooltip must not obscure the plotted canvas.
+            assert page.locator("#primary-chart [class*='tooltip']:visible").count()==0
             page.locator("#reset-action").click()
             page.locator("#reset-arm").click()
             expect(page.locator("#reset-dialog")).not_to_be_visible()

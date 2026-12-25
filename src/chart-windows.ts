@@ -1,7 +1,7 @@
 // Pure 5-hour window calculations shared by Android and Windows charts.
 export const FIVE_HOUR_MS=5*60*60*1000;
 const RESET_TOLERANCE=2*60*1000;
-export type HistoryQuotaSample={at:string;five_hour:number|null;five_reset:string|null};
+export type HistoryQuotaSample={at:string;five_hour:number|null;five_reset:string|null;primary_confirmed?:boolean|null};
 export type FiveHourWindow={start:number;end:number;estimated:boolean};
 export type ScheduledStart={at:number;kind:string;auto_count:number};
 const millis=(iso:string|null|undefined)=>iso?Date.parse(iso):NaN;
@@ -65,7 +65,7 @@ export function observedQuotaWindows(
  for(const s of samples){
   const used=kind==="five_hour"?s.five_hour:s.weekly;
   const end=kind==="five_hour"?s.five_reset:s.weekly_reset;
-  ingest(millis(s.at),millis(end),kind==="five_hour"&&typeof used==="number"&&used>0.05);
+  ingest(millis(s.at),millis(end),kind==="five_hour"&&typeof used==="number"&&used>0.05,kind==="five_hour"&&s.primary_confirmed===true);
  }
  // Only an active/confirmed 5h window can become the current projected anchor.
  // For weekly the server's current reset_at identifies the latest window.

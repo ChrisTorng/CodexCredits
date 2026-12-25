@@ -70,6 +70,39 @@ try {
   assert.deepEqual((await exchange({...phone,room:id(2)})).records,[]);
   assert.equal((await exchange(pc,{records:[{id:id(11),cipher:'a'.repeat(4097)}]})).status,400);
   assert.equal((await request('/v1/exchange',{...pc,after:0,records:[],unknown:'a'.repeat(513*1024)})).status,413);
+  // Simulate the reported multi-page backlog using real workerd HTTP/RPC/SQLite.
+  // Fresh room, shared account, disconnected devices with disjoint histories.
+  const largeRoom=id(90);
+  const mk=(d,start,count)=>({...d,room:largeRoom,cursor:0,out:Array.from({length:count},(_,i)=>({id:id(start+i),cipher:"fixture_"+(start+i)})),seen:new Set()});
+  const mobile=mk(phone,1000,850),desktop=mk(pc,3000,434);
+  async function drain(d,retryFirst=false){
+    let more,rounds=0;
+    do{
+      const batch=d.out.slice(0,100);
+      const req={room:d.room,device:d.device,platform:d.platform,after:d.cursor,records:batch};
+      let r=await request('/v1/exchange',req);
+      if(retryFirst){r=await request('/v1/exchange',req);retryFirst=false;}
+      assert.equal(r.status,200);
+      for(const row of r.records)d.seen.add(row.id);
+      d.cursor=r.cursor;
+      d.out.splice(0,batch.length);
+      more=r.more||d.out.length>0;
+      assert.ok(++rounds<=30);
+    }while(more);
+  }
+  await drain(mobile,true);
+  await drain(desktop,true);
+  await drain(mobile);
+  assert.equal(mobile.seen.size,1284);
+  assert.equal(desktop.seen.size,1284);
+  assert.deepEqual(mobile.seen,desktop.seen);
+  assert.equal(mobile.cursor,desktop.cursor);
+  const complete=await request('/v1/exchange',{room:largeRoom,device:mobile.device,platform:mobile.platform,after:mobile.cursor,records:[]});
+  assert.equal(complete.is_leader,false);
+  assert.equal(complete.leader.platform,'desktop');
+  assert.equal(complete.more,false);
+  assert.deepEqual(complete.records,[]);
+  console.log('PASS: real workerd multi-page history union (1,284 records, both devices, lost-response retries).');
   console.log('PASS: actual workerd HTTP, Durable Object RPC, SQLite state, authentication, room isolation, snapshot fencing, concurrent advisory claims, proof retention and request caps.');
 } finally {
   await mf.dispose();

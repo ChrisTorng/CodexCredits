@@ -194,3 +194,45 @@ test('Worker HTTP authentication denies admission before looking up rooms; authe
   assert.equal(separate.is_leader,true);
   assert.equal(rooms.size,2);
 });
+
+test('two devices converge on the full history after a multi-page backlog and an interrupted reply',()=>{
+  const c=new Coordinator(storage());
+  const common=Array.from({length:160},(_,i)=>record(i+1));
+  const a={...desktop,local:new Map(common.map(x=>[x.id,x.cipher])),out:common.concat(Array.from({length:434},(_,i)=>record(1001+i))),cursor:0};
+  const b={...phone,local:new Map(common.map(x=>[x.id,x.cipher])),out:common.concat(Array.from({length:850},(_,i)=>record(2001+i))),cursor:0};
+  const expected = new Set([...a.out,...b.out].map(x=>x.id));
+  let now=10, requests=0;
+  function drain(client,loseFirst=false){
+    let more;
+    do {
+      const batch=client.out.slice(0,100);
+      const dev={room:client.room,device:client.device,platform:client.platform};
+      const req={after:client.cursor,records:batch};
+      let result=exchange(c,dev,now++,req);
+      requests++;
+      // A lost HTTP reply must not advance the local cursor or consume uploads.
+      if(loseFirst){result=exchange(c,dev,now++,req);requests++;loseFirst=false;}
+      for(const row of result.records)client.local.set(row.id,row.cipher);
+      client.cursor=result.cursor;
+      client.out.splice(0,batch.length);
+      more=result.more || client.out.length>0;
+      assert.ok(requests<80,'backlog must converge in bounded pages');
+    }while(more);
+  }
+  drain(b,true);
+  drain(a,true);
+  drain(b);
+  drain(a);
+  assert.equal(a.local.size,expected.size);
+  assert.equal(b.local.size,expected.size);
+  assert.deepEqual(new Set(a.local.keys()),expected);
+  assert.deepEqual(new Set(b.local.keys()),expected);
+  assert.deepEqual(a.local,b.local);
+  assert.equal(a.cursor,b.cursor);
+  assert.equal(a.cursor,expected.size);
+  const last=exchange(c,phone,now++,{after:b.cursor});
+  assert.equal(last.more,false);
+  assert.equal(last.records.length,0);
+  assert.equal(last.leader.platform,'desktop');
+  assert.equal(last.is_leader,false);
+});

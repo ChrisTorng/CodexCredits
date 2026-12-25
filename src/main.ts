@@ -12,7 +12,7 @@ echarts.use([LineChart,GridComponent,TooltipComponent,LegendComponent,TitleCompo
 import {actualFiveHourWindows,observedQuotaWindows,eventConfirmedFiveHourWindows,historyScheduleGuides,interruptAtNextReset,idealSegment,idealQuotaSegment,windowBoundaries,readableBoundaries,clockLabel,FIVE_HOUR_MS,historyObservationLines} from "./chart-windows";
 import {buildHistoryFeed} from "./history-feed";
 import {globalResetSummary} from "./global-reset-ui";
-import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,bankedCountdown,bankedResetEligibility,bankedQuotaLabel,chartTooltipPosition,quotaInteriorTicks,timelineTicks,historyFallbackTicks} from "./credit-ui";
+import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,bankedCountdown,bankedResetEligibility,bankedQuotaLabel,quotaInteriorTicks,timelineTicks,historyFallbackTicks} from "./credit-ui";
 import "./style.css";
 
 type Mode="off"|"auto"|"custom";
@@ -23,23 +23,24 @@ type Settings={mode:Mode;missed_anchor_policy:MissedPolicy;sampling_minutes:numb
 type Usage={five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null;primary_confirmed:boolean;plan:string;allowed:boolean;limit_reached:boolean;checked_at:string};
 type Credit={id:string;title:string;description:string;expires_at:string};
 type Snapshot={settings:Settings;usage:Usage|null;credits:{count:number;available:Credit[]}|null;global:{last_reset_at:string|null;age_days:number|null;p24:number|null;p48:number|null;avg_days:number|null;median_days:number|null;median_estimate_at:string|null}|null;armed:boolean;ntfy_status:string;next:{at:number;kind:string;reason:string;auto_count:number}|null;projected_busy_until?:number|null;error:string|null;signed_in:boolean;refresh_in_progress?:boolean};
-type SyncStatus={enabled:boolean;endpoint:string|null;paired:boolean;role:"leader"|"follower"|"offline"|"disabled";leader:"desktop"|"android"|null;updated_at:number|null;error:string|null;version:string};
-type Sample={at:string;five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null};
+type SyncStatus={enabled:boolean;endpoint:string|null;paired:boolean;role:"leader"|"follower"|"offline"|"disabled";leader:"desktop"|"android"|null;updated_at:number|null;error:string|null;version:string;leader_expires_at?:number|null;uploaded?:number;downloaded?:number;backlog?:number;has_more?:boolean;history_complete?:boolean};
+type Sample={at:string;five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null;primary_confirmed?:boolean|null};
 type Event={at:string;kind:string;detail:string};
 const $=(id:string)=>document.getElementById(id)!;
 const app=$("app");
 const appIcon=new URL("../src-tauri/icons/brand.svg",import.meta.url).href;
 app.innerHTML=[
-`<header class="app-header"><img class="brand-icon" src="${appIcon}" alt=""><h1>Codex Credits</h1><button class="refresh-icon" id="top-refresh" title="更新用量" aria-label="更新用量">↻</button></header>`,
+`<header class="app-header"><img class="brand-icon" src="${appIcon}" alt=""><h1>Codex Credits</h1><button class="refresh-icon" id="top-refresh" title="更新狀態" aria-label="更新狀態">↻</button></header>`,
 '<nav class="tabs" aria-label="功能選單"><button class="tab narrow-tab active" data-tab="status">● 狀態</button><button class="tab narrow-tab" data-tab="history">▥ 歷程</button><button class="tab narrow-tab" data-tab="schedule">◷ 排程</button><button class="tab narrow-tab" data-tab="settings">⚙ 設定</button><button class="tab wide-tab active" data-group="usage">● 狀態與歷程</button><button class="tab wide-tab" data-group="planning">◷ 排程與設定</button></nav>',
 '<div class="content">',
 '<main class="page visible" id="page-status">',
 '<p id="account" class="account" role="status" hidden></p>',
-'<section class="card quota"><div class="card-title"><strong>5 小時</strong><strong id="primary-percent">—</strong></div><div class="quota-chart" id="primary-chart"></div></section>',
-'<section class="card quota"><div class="card-title"><strong>週用量</strong><strong id="weekly-percent">—</strong></div><div class="quota-chart" id="weekly-chart"></div></section>',
+'<p id="home-sync-status" class="sync-summary" role="status" aria-live="polite">跨裝置同步：確認中…</p>',
+'<section class="card quota"><div class="card-title"><strong>5 小時</strong><strong id="primary-percent">—</strong></div><div class="quota-chart" id="primary-chart"></div><div class="chart-readout" id="primary-chart-readout" aria-live="off"></div></section>',
+'<section class="card quota"><div class="card-title"><strong>週用量</strong><strong id="weekly-percent">—</strong></div><div class="quota-chart" id="weekly-chart"></div><div class="chart-readout" id="weekly-chart-readout" aria-live="off"></div></section>',
 '<section class="card compact"><h2>下一次排程</h2><p id="status-next">尚未排程</p></section>',
 '<p id="trigger-preview" class="note">請先登入</p>',
-'<div class="button-row"><button id="check" class="action">更新用量</button><button id="trigger" class="action" title="以最小 Codex 請求開始 5 小時用量視窗">開始 5h</button></div>',
+'<div class="button-row"><button id="check" class="action">更新狀態</button><button id="trigger" class="action" title="以最小 Codex 請求開始 5 小時用量視窗">開始 5h</button></div>',
 '<section class="card banked"><div class="card-title"><strong id="reset-title">Banked Reset</strong><button id="reset-action" class="banked-button">Banked Reset</button></div><div id="reset-expiry" class="meta"></div></section>',
 '<section class="card compact"><h2>Global Reset</h2><p id="global-reset">尚無資料 · codex-reset.com</p></section>',
 '</main>',
@@ -55,7 +56,7 @@ app.innerHTML=[
 '<section class="card editor-card"><div class="card-title"><strong>明天</strong><button class="small" id="tomorrow-edit">編輯</button></div><p id="tomorrow-summary">使用每週預設</p></section>',
 '</main>',
 '<main class="page history-page" id="page-history">',
-'<div class="history-charts" id="history-scroll" aria-label="每日用量歷程"><div id="history-days"></div></div>',
+'<div class="history-viewport"><div class="history-charts" id="history-scroll" role="region" tabindex="0" aria-label="每日用量歷程，可向上捲動"><div id="history-days"></div></div><div id="history-rail" aria-hidden="true" hidden><div id="history-thumb"></div></div></div>',
 
 '<section class="card history-events"><h2>事件與採樣</h2><div id="event-list">尚無用量採樣</div></section>',
 '</main>',
@@ -66,7 +67,7 @@ app.innerHTML=[
 '<div class="setting-row"><label for="theme">主題</label><select id="theme"><option value="system">跟隨系統</option><option value="light">淺色</option><option value="dark">深色</option></select></div>',
 '<div class="setting-row"><label for="sample">採樣間隔</label><select id="sample"><option value="10">10 分鐘</option><option value="15">15 分鐘</option><option value="30">30 分鐘</option><option value="60">60 分鐘</option></select></div>',
  '<section class="card compact sync-card"><div class="card-title sync-title"><h2>跨裝置同步</h2><button id="sync-toggle" class="small" type="button" aria-expanded="false" aria-controls="sync-details">設定</button></div><p id="sync-status" role="status" aria-live="polite">確認中…</p>',
-'<div id="sync-details" hidden><p class="note" id="sync-hint">同帳號同步，不同帳號資料分開。先配對已有排程的裝置。</p>',
+'<div id="sync-details" hidden><p class="note" id="sync-counts" hidden></p><p class="note" id="sync-hint">同帳號同步，不同帳號資料分開。先配對已有排程的裝置。</p>',
 '<form id="sync-form" autocomplete="off"><label for="sync-endpoint">同步網址</label><input id="sync-endpoint" type="url" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="512" placeholder="https://…" required>',
 '<label for="sync-code">配對碼</label><input id="sync-code" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none" maxlength="64" placeholder="64 位十六進位字元" required>',
 '<label class="sync-history"><input type="checkbox" id="sync-history">同步此帳號的既有歷程</label>',
@@ -133,6 +134,8 @@ if(androidRuntime){
 let snapshot:Snapshot|null=null;
 let syncStatus:SyncStatus|null=null;
 let syncStatusUnavailable=false,syncBusy=false,syncLoading=false,syncRevision=0;
+let syncStatusTask:Promise<void>|null=null;
+let lastCoordinationAttempt=0;
 let runtimeVersion=false,syncMessage="";
 let syncExpanded:boolean|null=null;
 const syncEndpoint=$("sync-endpoint") as HTMLInputElement;
@@ -150,8 +153,11 @@ async function loadVersion(){
   if(!showVersion(syncStatus?.version))$("app-version").textContent="無法讀取";
  }
 }
+function syncLeaseCurrent(s:SyncStatus|null){
+ return !!s?.leader&&!!s.leader_expires_at&&s.leader_expires_at*1000>Date.now()&&!s.error&&!syncStatusUnavailable&&(s.role==="leader"||s.role==="follower");
+}
 function syncPlanEditable(){
- return !(syncStatus?.enabled&&syncStatus.paired&&syncStatus.role==="follower"&&!syncStatus.error&&!syncStatusUnavailable);
+ return !(syncStatus?.enabled&&syncStatus.paired&&syncStatus.role==="follower"&&syncLeaseCurrent(syncStatus));
 }
 function renderSync(){
  const s=syncStatus;
@@ -161,19 +167,38 @@ function renderSync(){
  if(!signed){syncCode.value="";syncHistory.checked=false;}
  const platform=(v:SyncStatus["leader"])=>v==="desktop"?"電腦":v==="android"?"手機":"尚未確認";
  const details:string[]=[];
+ const current=syncLeaseCurrent(s);
+ let quality="muted";
  if(syncStatusUnavailable){
-  details.push("無法取得同步狀態");
+  details.push("同步狀態無法確認");
   if(paired)details.push("保留本機排程");
- }else if(!s){details.push("確認中…");}
- else if(!s.enabled){details.push("未啟用 · 僅本機");}
- else if(!s.paired){details.push("未完成配對");}
- else if(s.role==="offline"||s.error){details.push("同步離線 · 本機排程仍有效");}
- else if(s.role==="leader"){details.push("本機優先 · "+platform(s.leader));}
- else if(s.role==="follower"){details.push("備援 · "+platform(s.leader)+"優先");}
- else{details.push("已啟用 · 尚未確認主控");}
+  quality="warn";
+ }else if(!s){details.push("同步狀態確認中…");}
+ else if(!s.enabled){details.push("同步未啟用");}
+ else if(!s.paired){details.push("未完成配對");quality="warn";}
+ else if(s.role==="offline"||s.error){details.push("同步離線 · 本機排程仍有效");quality="warn";}
+ else if(!current){
+  details.push("主控待確認"+(s.leader?"（上次："+platform(s.leader)+"）":""));quality="warn";
+ }else{
+  details.push("主控："+platform(s.leader)+(s.role==="leader"?"（本機）":"（另一裝置）"));
+  quality="ok";
+  if(s.history_complete===true){details.push("本機同步完成");}
+  else if(s.has_more||((s.backlog??0)>0)){
+   details.push("歷程同步中"+((s.backlog??0)>0?"（待傳 "+s.backlog+" 筆以上）":""));quality="warn";
+  }else{details.push("歷程尚未確認");quality="warn";}
+ }
  if(s?.enabled&&s.paired)details.push("最近同步："+(s.updated_at?fdate(new Date(s.updated_at*1000).toISOString()):"尚無紀錄"));
  if(!signed)details.push("請先登入 ChatGPT");
- $("sync-status").textContent=details.join(" · ");
+ const summary=details.join(" · ");
+ $("sync-status").textContent=summary;
+ $("home-sync-status").textContent=summary;
+ $("home-sync-status").dataset.quality=quality;
+ $("sync-status").dataset.quality=quality;
+ // Keep the two main screens compact; transfer counts are in expanded details.
+ const count=$("sync-counts");
+ count.textContent=s?.enabled&&s.paired&&(s.uploaded!=null||s.downloaded!=null)?
+  "本次傳送 "+(s.uploaded??0)+" 筆 · 接收 "+(s.downloaded??0)+" 筆":"";
+ count.hidden=!count.textContent;
  const expanded=syncExpanded??(!!s&&!paired&&signed);
  $("sync-details").hidden=!expanded;
  $("sync-toggle").setAttribute("aria-expanded",String(expanded));
@@ -203,19 +228,43 @@ function renderSync(){
  if(s&&!runtimeVersion)showVersion(s.version);
  if(s?.endpoint&&document.activeElement!==syncEndpoint&&(!syncEndpoint.value||paired))syncEndpoint.value=s.endpoint;
 }
-async function refreshSyncStatus(){
- if(syncBusy||syncLoading)return;
+async function refreshSyncStatus(active=false,force=false){
+ if(syncBusy)return;
+ if(active)lastCoordinationAttempt=Date.now();
+ if(syncStatusTask){
+  await syncStatusTask;
+  if(!active&&!force)return;
+  if(syncBusy)return;
+ }
  syncLoading=true;renderSync();
  const revision=syncRevision;
- try{
-  const s=await invoke<SyncStatus>("sync_status");
-  if(revision===syncRevision){
-   if(!s||typeof s.enabled!=="boolean")throw new Error("invalid status");
-   syncStatus=s;syncStatusUnavailable=false;
+ const task=(async()=>{
+  try{
+   const s=await invoke<SyncStatus>(active?"sync_now":"sync_status");
+   if(revision===syncRevision){
+    if(!s||typeof s.enabled!=="boolean")throw new Error("invalid status");
+    syncStatus=s;syncStatusUnavailable=false;
+   }
+  }catch{
+   if(revision===syncRevision)syncStatusUnavailable=true;
   }
- }catch{
-  if(revision===syncRevision)syncStatusUnavailable=true;
- }finally{syncLoading=false;renderSync();}
+ })();
+ syncStatusTask=task;
+ try{await task;}finally{
+  if(syncStatusTask===task){syncStatusTask=null;syncLoading=false;renderSync();}
+ }
+}
+// A live desktop can preempt a phone's still-valid lease. Refresh cached
+// coordination on entering settings/foreground when older than 90 seconds,
+// without adding network calls on every tab click or render.
+async function refreshCoordinationIfStale(){
+ if(document.hidden||refreshing||snapshot?.refresh_in_progress||!snapshot?.signed_in)return;
+ await refreshSyncStatus();
+ if(!syncStatus?.paired||!syncStatus.enabled||syncBusy||refreshing)return;
+ const now=Date.now(),updated=(syncStatus.updated_at??0)*1000;
+ if(now-lastCoordinationAttempt<90_000||updated>0&&now-updated<90_000)return;
+ await refreshSyncStatus(true);
+ await loadLocalState().catch(()=>{});
 }
 $("sync-toggle").onclick=()=>{
  const wasExpanded=$("sync-toggle").getAttribute("aria-expanded")==="true";
@@ -223,7 +272,7 @@ $("sync-toggle").onclick=()=>{
  if(wasExpanded){syncCode.value="";syncHistory.checked=false;syncMessage="";}
  renderSync();
 };
-$("sync-recheck").onclick=()=>{syncMessage="";void refreshSyncStatus();};
+$("sync-recheck").onclick=()=>{syncMessage="";void refreshSyncStatus(true).finally(()=>loadLocalState().catch(()=>{}));};
 ($("sync-form") as HTMLFormElement).onsubmit=async e=>{
  e.preventDefault();
  if(syncBusy||syncStatusUnavailable||!snapshot?.signed_in||syncStatus?.paired)return;
@@ -285,14 +334,27 @@ let draft:Rule[]=[];
 let overrideOn=false;
 let resumeAutoCount:number|null=null;
 const charts:Record<string,echarts.ECharts>={};
-const getChart=(id:string)=>charts[id]??(charts[id]=echarts.init($(id),undefined,{renderer:"canvas"}));
+const getChart=(id:string)=>charts[id]??(charts[id]=echarts.init(document.getElementById(id+"-plot")??$(id),undefined,{renderer:"canvas"}));
 // History uses lightweight day placeholders; only the viewport and its two
 // neighbouring days own charts/canvases. Retain the scroll anchor across refreshes.
 let historyDays:string[]=[],historyRowHeight=160,historyInitialized=false,historyFrame=0;
 let historyAnalysis:{windows:ReturnType<typeof interruptAtNextReset>;weekly:ReturnType<typeof observedQuotaWindows>}|null=null;
 const historyScroll=$("history-scroll");
 const historyKey=(id:string)=>id.startsWith("history-day-");
-function disposeHistory(id:string){charts[id]?.dispose();delete charts[id];}
+function disposeHistory(id:string){charts[id]?.dispose();delete charts[id];delete chartReadoutData[id];delete chartSelection[id];}
+// Android WebViews use an overlay scrollbar that disappears when idle.
+// Mirror scroll position in a thin permanent rail when older days exist.
+function updateHistoryRail(){
+ const rail=$("history-rail"),thumb=$("history-thumb");
+ const viewport=historyScroll.clientHeight,total=historyScroll.scrollHeight;
+ const scrollable=viewport>0&&total-viewport>2;
+ rail.hidden=!scrollable;
+ if(!scrollable)return;
+ const height=Math.max(18,viewport*viewport/total);
+ const top=(viewport-height)*historyScroll.scrollTop/(total-viewport);
+ thumb.style.height=height+"px";
+ thumb.style.transform="translateY("+Math.round(top)+"px)";
+}
 function historyAtEnd(){return historyScroll.scrollHeight-historyScroll.clientHeight-historyScroll.scrollTop<6;}
 function historyDayKeys():string[]{
  const current=today(),d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate()-1);
@@ -311,7 +373,7 @@ function syncHistoryDays(reloadDays=false){
  if(!historyScroll.clientHeight)return;
  const days=reloadDays||!historyDays.length?historyDayKeys():historyDays,height=Math.max(112,Math.floor(historyScroll.clientHeight/2));
  const changed=days.join("|")!==historyDays.join("|"),resized=height!==historyRowHeight;
- if(!changed&&!resized&&historyInitialized)return;
+ if(!changed&&!resized&&historyInitialized){updateHistoryRail();return;}
  const follow=!historyInitialized||historyAtEnd();
  const priorIndex=Math.min(historyDays.length-1,Math.max(0,Math.floor(historyScroll.scrollTop/historyRowHeight)));
  const priorDay=historyDays[priorIndex],fraction=(historyScroll.scrollTop-priorIndex*historyRowHeight)/historyRowHeight;
@@ -320,13 +382,16 @@ function syncHistoryDays(reloadDays=false){
   historyDays=days;
   $("history-days").replaceChildren(...days.map(day=>{
    const el=document.createElement("div");el.id="history-day-"+day;el.className="history-chart";
-   el.dataset.day=day;el.setAttribute("aria-label",day+" 用量圖表");return el;
+   el.dataset.day=day;el.setAttribute("aria-label",day+" 用量圖表");
+   const plot=document.createElement("div");plot.id=el.id+"-plot";plot.className="history-plot";
+   const readout=document.createElement("div");readout.id=el.id+"-readout";readout.className="chart-readout";
+   el.append(plot,readout);return el;
   }));
  }
  historyRowHeight=height;historyScroll.style.setProperty("--history-day-height",height+"px");
  const index=historyDays.indexOf(priorDay);
  historyScroll.scrollTop=follow?historyScroll.scrollHeight-historyScroll.clientHeight:Math.max(0,(Math.max(0,index)+fraction)*height);
- historyInitialized=true;
+ historyInitialized=true;updateHistoryRail();
 }
 function refreshHistoryAnalysis(){
  const u=snapshot?.usage,now=Date.now();
@@ -350,7 +415,8 @@ historyScroll.addEventListener("scroll",()=>{
  if(historyFrame)return;
  historyFrame=requestAnimationFrame(()=>{
   historyFrame=0;
-  for(const id of Object.keys(charts))if(historyKey(id))charts[id].dispatchAction({type:"hideTip"});
+  updateHistoryRail();
+  for(const id of Object.keys(charts))if(historyKey(id)){charts[id].dispatchAction({type:"hideTip"});clearChartReadout(id);}
   renderVisibleHistory();
  });
 },{passive:true});
@@ -366,7 +432,7 @@ historyScroll.addEventListener("touchend",e=>{if(historyTouch?.vertical)e.stopPr
 historyScroll.addEventListener("touchcancel",()=>{historyTouch=null;},{passive:true});
 // Hidden pages have no layout box; resize only the small set of live canvases.
 const resizeVisibleCharts=()=>{
- if(historyScroll.clientHeight&&snapshot){syncHistoryDays();renderVisibleHistory();}
+ if(historyScroll.clientHeight&&snapshot){syncHistoryDays();renderVisibleHistory();updateHistoryRail();}
  for(const [id,chart] of Object.entries(charts))if(document.getElementById(id)?.getClientRects().length)chart.resize();
 };
 const safeRemaining=(used:number|null|undefined)=>used==null?null:Math.max(0,Math.min(100,100-used));
@@ -416,7 +482,8 @@ function showPage(name:string){
  const pages=wideLayout.matches?(group==="usage"?["status","history"]:["schedule","settings"]):[name];
  if(pages.includes("settings")){void refreshNotificationPermission();void checkAlarmPolicy();}
  else{syncCode.value="";syncHistory.checked=false;syncExpanded=null;syncMessage="";}
- if(pages.includes("settings")||pages.includes("schedule"))void refreshSyncStatus();
+ if(pages.includes("settings")||pages.includes("schedule"))void refreshCoordinationIfStale();
+ else void refreshSyncStatus();
  for(const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".tab"))){
   const selected=btn.dataset.group?btn.dataset.group===group:btn.dataset.tab===name;
   btn.classList.toggle("active",selected);btn.setAttribute("aria-selected",String(selected));
@@ -464,6 +531,59 @@ async function refreshNotificationPermission(){
 function chartPalette(){return theme==="dark"||(theme==="system"&&matchMedia("(prefers-color-scheme: dark)").matches)
  ?{text:"#a6acb7",grid:"#3d424b",bg:"#1f2227"}:{text:"#737983",grid:"#e2e5ea",bg:"#ffffff"};}
 // Draw precise beginning/end markers instead of rounded fixed-hour ticks.
+type ReadoutPoint=readonly [number,number|null];
+type ReadoutSeries={label:string;points:readonly ReadoutPoint[]};
+type ReadoutData={series:readonly ReadoutSeries[];start:number;end:number;ideal?:readonly number[][]};
+const chartReadoutData:Record<string,ReadoutData>={};
+const chartSelection:Record<string,number>={};
+// Keep the pointer line in the plot and the values entirely outside the plot.
+// Use actual observations with their real timestamps rather than interpolated
+// values across missing telemetry. A selected gap remains a gap.
+function updateChartReadout(id:string,target:number){
+ const el=document.getElementById(id+"-readout"),data=chartReadoutData[id],chart=charts[id];
+ if(!el||!data||!chart||!Number.isFinite(target))return;
+ chartSelection[id]=target;
+ const tolerance=Math.max((snapshot?.settings.sampling_minutes??10)*90_000,(data.end-data.start)/Math.max(1,chart.getWidth())*8);
+ let nearest=Infinity;
+ for(const series of data.series)for(const [time,value] of series.points){
+  if(value!==null&&Math.abs(time-target)<Math.abs(nearest-target))nearest=time;
+ }
+ const chosen=Number.isFinite(nearest)&&Math.abs(nearest-target)<=tolerance?nearest:target;
+ const parts=[fdate(new Date(chosen).toISOString())];
+ if(chosen===nearest){
+  for(const series of data.series){
+   const value=series.points.find(row=>row[0]===nearest&&row[1]!==null)?.[1];
+   if(value!=null)parts.push(series.label+" "+Math.round(value)+"%");
+  }
+ }else parts.push("無採樣");
+ const ideal=data.ideal;
+ if(ideal&&ideal.length===2&&chosen>=ideal[0][0]&&chosen<=ideal[1][0]&&ideal[1][0]>ideal[0][0]){
+  const [a,b]=ideal,remaining=a[1]+(b[1]-a[1])*(chosen-a[0])/(b[0]-a[0]);
+  parts.push("理想 "+Math.round(remaining)+"%");
+ }
+ el.textContent=parts.join(" · ");el.title=el.textContent;
+}
+function clearChartReadout(id:string){
+ delete chartSelection[id];
+ const el=document.getElementById(id+"-readout");if(el){el.textContent="";el.title="";}
+}
+const coarsePointer=matchMedia("(pointer: coarse)");
+const readoutBound=new WeakSet<echarts.ECharts>();
+function bindChartReadout(id:string,chart:echarts.ECharts,data:ReadoutData){
+ chartReadoutData[id]=data;
+ if(!readoutBound.has(chart)){
+  readoutBound.add(chart);
+  const pick=(e:{offsetX:number;offsetY:number})=>{
+   if(!chart.containPixel({gridIndex:0},[e.offsetX,e.offsetY]))return;
+   const t=chart.convertFromPixel({xAxisIndex:0},e.offsetX);
+   if(typeof t==="number")updateChartReadout(id,t);
+  };
+  chart.getZr().on("mousemove",e=>{if(!coarsePointer.matches)pick(e);});
+  chart.getZr().on("click",pick);
+  chart.getZr().on("globalout",()=>{if(!coarsePointer.matches)clearChartReadout(id);});
+ }
+ if(chartSelection[id]!=null)updateChartReadout(id,chartSelection[id]);
+}
 function paintQuota(id:string,used:number|null|undefined,reset:string|null|undefined,weekly:boolean,confirmed:boolean){
  const chart=getChart(id),p=chartPalette();
  const until=reset?Date.parse(reset):NaN,span=weekly?7*24*3600000:FIVE_HOUR_MS;
@@ -506,10 +626,8 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
   xAxis:{type:"time",min:valid?start:undefined,max:valid?until:undefined,
    axisLine:{show:false},splitLine:{show:!valid,lineStyle:{color:p.grid}},axisLabel:{show:!valid},axisTick:{show:false}},
   yAxis:{type:"value",min:0,max:100,interval:50,axisLabel:{show:false},axisLine:{show:false},axisTick:{show:false},splitLine:{lineStyle:{color:p.grid}}},
-  tooltip:{trigger:"axis",confine:true,
-    position:(point:number[],_params:unknown,_dom:unknown,_rect:unknown,size:{viewSize:number[];contentSize:number[]})=>
-     chartTooltipPosition(point,size.viewSize,size.contentSize),
-    valueFormatter:(v:unknown)=>typeof v==="number"?Math.round(v)+"% 剩餘":String(v)},
+  tooltip:{trigger:"axis",triggerOn:coarsePointer.matches?"click":"mousemove|click",showContent:false,
+    axisPointer:{type:"line",snap:false,label:{show:false}}},
   series:[
    {name:"理想剩餘",type:"line",data:ideal,showSymbol:false,silent:true,lineStyle:{color,type:"dashed",width:1.5,opacity:.8}},
    {name:"實際剩餘",type:"line",data:valid?actual:[],showSymbol:false,connectNulls:false,lineStyle:{width:2.4,color},itemStyle:{color},
@@ -521,10 +639,11 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
    type:"text",left:10,top:"45%",style:{text:
     !snapshot?.signed_in?"請先登入":
     !snapshot?.usage?.checked_at?"正在取得最新用量…":
-    (now-Date.parse(snapshot.usage.checked_at)>15*60000)?"等待更新用量…":
+    (now-Date.parse(snapshot.usage.checked_at)>15*60000)?"等待更新狀態…":
     weekly?"未啟動":"尚未啟動 · 等待觸發",fill:p.text,fontSize:11}
   }]
  },true);
+ bindChartReadout(id,chart,{start,end:until,series:[{label:"實際",points:valid?actual:[]}],ideal});
 }
 function paintHistory(id:string,dateKey:string){
  const chart=getChart(id),p=chartPalette();
@@ -568,10 +687,8 @@ function paintHistory(id:string,dateKey:string){
     formatter:(v:number)=>clockLabel(v)},
    axisLine:{show:false},splitLine:{show:false},axisTick:{show:false}},
   yAxis:{type:"value",min:0,max:100,interval:50,axisLabel:{show:false},axisLine:{show:false},splitLine:{lineStyle:{color:p.grid}}},
-  tooltip:{trigger:"axis",triggerOn:matchMedia("(pointer: coarse)").matches?"click":"mousemove|click",confine:true,
-    position:(point:number[],_params:unknown,_dom:unknown,_rect:unknown,size:{viewSize:number[];contentSize:number[]})=>
-     chartTooltipPosition(point,size.viewSize,size.contentSize),
-    valueFormatter:(value:unknown)=>typeof value==="number"?Math.round(value)+"% 剩餘":String(value)},
+  tooltip:{trigger:"axis",triggerOn:coarsePointer.matches?"click":"mousemove|click",showContent:false,
+    axisPointer:{type:"line",snap:false,label:{show:false}}},
   series:[
    ...windows.map(w=>({
     name:w.estimated?"5 小時預估理想":"5 小時理想",type:"line",data:idealSegment(w,start,end),
@@ -590,6 +707,7 @@ function paintHistory(id:string,dateKey:string){
     markLine:globalMark?{symbol:["none","none"],silent:true,label:{show:false},data:[globalMark]}:undefined}
   ]
  },true);
+ bindChartReadout(id,chart,{start,end,series:[{label:"5h",points:lines.active},{label:"未確認",points:lines.idle},{label:"週",points:lines.weekly}]});
 }
 function draw(){
  if(!snapshot)return;
@@ -625,7 +743,7 @@ function render(){
  const checkedAt=u?.checked_at?Date.parse(u.checked_at):0;
  const stale=!Number.isFinite(checkedAt)||checkedAt<=0||Date.now()-checkedAt>15*60000;
  $("trigger-preview").textContent=!s.signed_in?"請先登入":
-   stale?(updating?"更新用量中…":u?.checked_at?"上次採樣 "+fdate(u.checked_at)+" · 請更新用量":"尚無最新用量 · 請更新用量"):
+   stale?(updating?"更新狀態中…":u?.checked_at?"上次採樣 "+fdate(u.checked_at)+" · 請更新狀態":"尚無最新用量 · 請更新狀態"):
    confirmed?"5h 視窗已確認啟動 · 下次可開始："+fdate(u?.five_reset):
    "5h 尚未確認啟動 · 可立即開始（目前重置時間可能只是預估）";
  ($("trigger") as HTMLButtonElement).disabled=!s.signed_in||stale||confirmed||!u?.allowed||u?.weekly===100;
@@ -746,9 +864,17 @@ async function refresh(){
  if(refreshing||snapshot?.refresh_in_progress||!snapshot?.signed_in)return false;
  refreshing=true;
  closeToast();render();
- try{await call("refresh");await loadLocalState();return true;}
- catch(e){toast("更新失敗："+String(e));await load();return false;}
- finally{refreshing=false;render();}
+ let success=true;
+ try{await call("refresh");}
+ catch(e){success=false;toast("更新失敗："+String(e));}
+ finally{
+  // Native refresh also performs relay exchange. Always reread merged history
+  // and the coordinator result, even if official quota refresh itself failed.
+  try{await loadLocalState();}catch(e){success=false;toast("讀取狀態失敗："+String(e));await load();}
+  await refreshSyncStatus(false,true);
+  refreshing=false;render();
+ }
+ return success;
 }
 async function refreshIfStale(){
  if(document.hidden||loginInProgress||refreshing||!snapshot?.signed_in||snapshot.refresh_in_progress)return;
@@ -759,7 +885,10 @@ async function refreshIfStale(){
  lastForegroundRefresh=now;
  await refresh();
 }
-const foregroundUpdate=()=>{if(!document.hidden){if($("page-settings").classList.contains("visible"))void checkAlarmPolicy();if($("page-settings").classList.contains("visible")||$("page-schedule").classList.contains("visible"))void refreshSyncStatus();void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});}};
+const foregroundUpdate=()=>{if(!document.hidden){
+ if($("page-settings").classList.contains("visible"))void checkAlarmPolicy();
+ void loadLocalState().then(async()=>{await refreshIfStale();await refreshCoordinationIfStale();}).catch(()=>{});
+}};
 document.addEventListener("visibilitychange",foregroundUpdate);
 window.addEventListener("focus",foregroundUpdate);
 $("top-refresh").onclick=refresh;$("check").onclick=refresh;
@@ -772,7 +901,7 @@ $("trigger").onclick=async()=>{
   await loadLocalState();
   if(result==="started")toast("已確認建立新的 5h 視窗");
   else if(result==="unchanged")toast("Codex 請求已完成，但官方 5h 重置時間未改變；沒有重新開始新視窗");
-  else toast("Codex 請求已完成；目前尚無法確認新的 5h 視窗，請稍後更新用量");
+  else toast("Codex 請求已完成；目前尚無法確認新的 5h 視窗，請稍後更新狀態");
  }catch(e){toast("Codex 請求未完成："+String(e));await loadLocalState();}
  finally{if(snapshot)render();}
 };
@@ -790,8 +919,8 @@ $("reset-action").onclick=()=>{
   "，每週剩餘 "+bankedQuotaLabel(eligibility.weeklyRemaining)+"。";
  const effects="使用後，符合方案範圍的已用額度會補回 100%；尚未使用的剩餘額度不會疊加。" +
   "已是 100% 的額度不會重新開始，其他重置週期與下次自動重置時間可能改變。";
- const reason=!fresh?"目前顯示的是舊資料，請先更新用量。":
-  !eligibility.known?"尚未取得有效用量，請先更新用量。":
+ const reason=!fresh?"目前顯示的是舊資料，請先更新狀態。":
+  !eligibility.known?"尚未取得有效用量，請先更新狀態。":
   !eligibility.eligible?"目前無須重置：OpenAI 要求至少一項適用額度剩餘低於 80%。Banked Reset 不會因此被扣除。":"符合官方手動重置條件。";
  $("reset-dialog-desc").textContent="每次只使用最早到期的一張 Banked Reset。\n"+
   quotaText+"\n"+effects+"\n"+reason+
@@ -1116,14 +1245,14 @@ const obs=new ResizeObserver(resizeVisibleCharts);
 obs.observe($("app"));
 void listen("credits:updated",()=>{
  void loadLocalState().catch(e=>toast("本機用量同步失敗："+String(e)));
- if($("page-settings").classList.contains("visible")||$("page-schedule").classList.contains("visible"))void refreshSyncStatus();
+ void refreshSyncStatus();
 });
 type LocalState={snapshot:Snapshot;history:Sample[];events:Event[]};
 async function initialize(){
  void loadVersion();
  void refreshSyncStatus();
  // One local IPC restores the saved snapshot, samples, and events before online refresh.
- try{await loadLocalState();}
+ try{await loadLocalState();void refreshCoordinationIfStale();}
  catch(e){toast("讀取本機資料失敗："+String(e));}
  requestAnimationFrame(()=>{resizeVisibleCharts();draw();});
  await refreshNotificationPermission();
@@ -1138,5 +1267,5 @@ void initialize();
 // Refresh the local expiry countdown even when quota polling is idle.
 setInterval(()=>{
  if(snapshot)render();
- if(!document.hidden){void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});if($("page-settings").classList.contains("visible")||$("page-schedule").classList.contains("visible"))void refreshSyncStatus();}
+ if(!document.hidden){void loadLocalState().then(()=>refreshIfStale()).catch(()=>{});void refreshSyncStatus();}
 },60_000);

@@ -636,6 +636,9 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
 #[tauri::command]async fn refresh(app:AppHandle,s:tauri::State<'_,Arc<State>>)->Result<api::Usage,String>{
  let result=refresh_internal(&s,true).await;
  if let Err(ref e)=result{*s.error.lock().unwrap()=Some(e.clone());}
+ // A manual status refresh always exchanges history, even if the official
+ // quota GET failed or the unpaired/local mode needs no relay.
+ let _=sync_now_inner(&s).await;
  let _=app.emit("credits:updated",());result
 }
 #[tauri::command]async fn manual_trigger(app:AppHandle,s:tauri::State<'_,Arc<State>>)->Result<TriggerOutcome,String>{
@@ -936,6 +939,46 @@ async fn run_planned(s:&State,planned:engine::Next){
  }
  replan(s);
 }
+async fn sync_now_inner(s:&State)->Result<serde_json::Value,String>{
+ #[cfg(not(target_os="android"))]
+ {serde_json::to_value(device_sync::sync_now(s).await).map_err(|_|"同步格式錯誤".into())}
+ #[cfg(target_os="android")]
+ {
+  let _update=s.updating.lock().await;
+  // One-time repair of the formerly native-capped history, scoped by the
+  // native verified account boundary. Keep the SQLite original untouched.
+  if let Ok(Ok(status))=tokio::task::spawn_blocking(android_bridge::sync_status).await {
+   if status["paired"]==true{
+    if let Some(since)=status["history_since_ms"].as_i64().filter(|v|*v>=0){
+     let marker=format!("android_sync_cache_backfill_v1:{since}");
+     let retain=s.settings.lock().unwrap().retention_days;
+     let payload={
+      let db=s.db.lock().unwrap();
+      if storage::get_meta(&db,&marker).is_none(){
+       legacy::android_history_for_sync(&db,since,retain).ok().map(|records|serde_json::json!({"history_since_ms":since,"records":records}).to_string())
+      }else{None}
+     };
+     if let Some(payload)=payload{
+      if let Ok(Ok(imported))=tokio::task::spawn_blocking(move||android_bridge::sync_history(&payload)).await{
+       if imported["paired"]==true&&imported["history_since_ms"]==since&&imported["history_imported"].as_u64().is_some(){
+        let _=storage::set_meta(&s.db.lock().unwrap(),&marker,Some("done"));
+       }
+      }
+     }
+    }
+   }
+  }
+  let status=tokio::task::spawn_blocking(android_bridge::sync_now).await.map_err(|_|"同步工作失敗")??;
+  legacy::sync_native(&s.db.lock().unwrap())?;
+  Ok(status)
+ }
+}
+#[tauri::command]
+async fn sync_now(app:AppHandle,s:tauri::State<'_,Arc<State>>)->Result<serde_json::Value,String>{
+ let status=sync_now_inner(&s).await;
+ let _=app.emit("credits:updated",());
+ status
+}
 #[tauri::command]
 async fn sync_status(s:tauri::State<'_,Arc<State>>)->Result<serde_json::Value,String>{
  #[cfg(not(target_os="android"))] {serde_json::to_value(device_sync::status(&s)).map_err(|_|"同步格式錯誤".into())}
@@ -1135,7 +1178,7 @@ pub fn run(){
  .invoke_handler(tauri::generate_handler![
   get_snapshot,save_settings,login_with_chatgpt,sign_out,refresh,manual_trigger,
   banked_reset,toggle_banked_armed,ntfy_test,native_notify_test,get_local_state,
-  android_platform_status,android_open_system_settings,sync_status,sync_configure,sync_disable
+  android_platform_status,android_open_system_settings,sync_status,sync_now,sync_configure,sync_disable
  ])
  .run(tauri::generate_context!()).expect("CodexCredits could not start");
 }

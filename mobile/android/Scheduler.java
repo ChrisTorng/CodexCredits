@@ -1813,6 +1813,9 @@ final class Scheduler {
         if(js==null)return;
         boolean armed=isBankedResetArmed(c);
         long delay=ScheduleDelivery.samplingInterval(DeviceSync.follower(c),armed,samplingMinutes(c))*60_000L;
+        // Catch up bounded history pages quickly without increasing steady
+        // background sampling. Offline errors retain the normal interval.
+        if(DeviceSync.historyBacklog(c))delay=Math.min(delay,60_000L);
         JobInfo job=new JobInfo.Builder(SAMPLE_JOB_ID,
                 new ComponentName(c,SamplingJobService.class))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)

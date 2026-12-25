@@ -197,3 +197,24 @@ button.primary{color:#fff;background:var(--blue);border-color:var(--blue)}
 #sync-details[hidden],#sync-form [hidden],#sync-hint[hidden]{display:none!important}
 .sync-card #sync-status{line-height:1.35;margin:2px 0}
 #sync-details{margin-top:6px}
+
+/* The status page shows the last confirmed coordinator result at a glance. */
+.sync-summary{font-size:12px;color:var(--sub);line-height:1.35;padding:2px 3px 4px;overflow-wrap:anywhere}
+.sync-summary[data-quality="warn"],#sync-status[data-quality="warn"]{color:var(--warning)}
+.sync-summary[data-quality="ok"]{color:var(--text)}
+/* Readouts never overlap canvas content or move the layout when selected. */
+.quota{height:135px;min-height:135px}
+.chart-readout{height:15px;line-height:15px;font-size:10px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums;padding:0 4px}
+.history-chart{display:flex;flex-direction:column}
+.history-plot{min-height:0;flex:1;width:100%}
+.history-chart>.chart-readout{flex:0 0 15px}
+.history-viewport{position:relative;flex:1 1 260px;min-height:0;display:flex;overflow:hidden}
+.history-viewport .history-charts{min-height:0;width:100%;flex:1 1 auto}
+#history-rail{display:none}
+@media(max-width:939px){
+ .history-viewport .history-charts{scrollbar-width:none;padding-right:7px}
+ .history-viewport .history-charts::-webkit-scrollbar{display:none}
+ #history-rail:not([hidden]){display:block;position:absolute;right:1px;top:0;bottom:0;width:4px;background:var(--border);border-radius:3px;pointer-events:none}
+ #history-thumb{width:100%;border-radius:3px;background:var(--muted)}
+}
+#sync-counts[hidden]{display:none!important}

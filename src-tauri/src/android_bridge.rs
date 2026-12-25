@@ -86,6 +86,12 @@ pub fn open_system_settings(kind:&str)->Result<(),String>{call("openSystemSettin
 pub fn sync_status()->Result<serde_json::Value,String>{
  serde_json::from_str(&call("syncStatus",&[])?.ok_or("同步狀態無法取得")?).map_err(|_|"同步格式錯誤".into())
 }
+pub fn sync_now()->Result<serde_json::Value,String>{
+ serde_json::from_str(&call("syncNow",&[])?.ok_or("同步工作未完成")?).map_err(|_|"同步格式錯誤".into())
+}
+pub fn sync_history(value:&str)->Result<serde_json::Value,String>{
+ serde_json::from_str(&call("syncHistory",&[value])?.ok_or("同步歷程處理失敗")?).map_err(|_|"同步格式錯誤".into())
+}
 pub fn sync_configure(value:&str)->Result<serde_json::Value,String>{
  serde_json::from_str(&call("syncConfigure",&[value])?.ok_or("同步設定失敗")?).map_err(|_|"同步格式錯誤".into())
 }

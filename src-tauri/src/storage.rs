@@ -7,10 +7,17 @@ pub fn open(path:&Path)->Result<Connection,String>{
  let conn=Connection::open(path).map_err(|e|e.to_string())?;
  conn.execute_batch("PRAGMA journal_mode=WAL;
   CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY,at TEXT NOT NULL,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT);
+  CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY,at TEXT NOT NULL,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT,primary_confirmed INTEGER);
   CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,at TEXT NOT NULL,kind TEXT NOT NULL,detail TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS idx_samples_at ON samples(at);
   CREATE INDEX IF NOT EXISTS idx_events_at ON events(at);").map_err(|e|e.to_string())?;
+ let has_confirmation={
+  let mut stmt=conn.prepare("PRAGMA table_info(samples)").map_err(|e|e.to_string())?;
+  let names=stmt.query_map([],|r|r.get::<_,String>(1)).map_err(|e|e.to_string())?
+   .collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+  names.iter().any(|name|name=="primary_confirmed")
+ };
+ if !has_confirmation{conn.execute("ALTER TABLE samples ADD COLUMN primary_confirmed INTEGER",[]).map_err(|e|e.to_string())?;}
  Ok(conn)
 }
 pub fn get_meta(db:&Connection,key:&str)->Option<String>{
@@ -87,10 +94,10 @@ pub fn cleanup(db:&Connection,days:i64)->Result<(),String>{
  db.execute("DELETE FROM events WHERE at < ?1",params![cutoff]).map_err(|e|e.to_string())?;Ok(())
 }
 pub fn history(db:&Connection)->Result<Vec<serde_json::Value>,String>{
- let mut stmt=db.prepare("SELECT at,five_hour,weekly,five_reset,weekly_reset FROM samples ORDER BY julianday(at) DESC,id DESC").map_err(|e|e.to_string())?;
+ let mut stmt=db.prepare("SELECT at,five_hour,weekly,five_reset,weekly_reset,primary_confirmed FROM samples ORDER BY julianday(at) DESC,id DESC").map_err(|e|e.to_string())?;
  let rows=stmt.query_map([],|r|Ok(serde_json::json!({
   "at":r.get::<_,String>(0)?,"five_hour":r.get::<_,Option<f64>>(1)?,"weekly":r.get::<_,Option<f64>>(2)?,
-  "five_reset":r.get::<_,Option<String>>(3)?,"weekly_reset":r.get::<_,Option<String>>(4)?
+  "five_reset":r.get::<_,Option<String>>(3)?,"weekly_reset":r.get::<_,Option<String>>(4)?,"primary_confirmed":r.get::<_,Option<bool>>(5)?
  }))).map_err(|e|e.to_string())?;
  let mut out=Vec::new();for row in rows{out.push(row.map_err(|e|e.to_string())?);}out.reverse();Ok(out)
 }
@@ -116,7 +123,7 @@ pub fn reconcile_global_resets(db:&Connection,verified:&[i64])->Result<usize,Str
  Ok(ids.len())
 }
 pub fn events(db:&Connection)->Result<Vec<serde_json::Value>,String>{
- let mut stmt=db.prepare("SELECT at,kind,detail FROM events ORDER BY id DESC").map_err(|e|e.to_string())?;
+ let mut stmt=db.prepare("SELECT at,kind,detail FROM events ORDER BY julianday(at) DESC,id DESC").map_err(|e|e.to_string())?;
  let rows=stmt.query_map([],|r|Ok(serde_json::json!({"at":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"detail":r.get::<_,String>(2)?})))
   .map_err(|e|e.to_string())?;
  let mut out=Vec::new();for row in rows{out.push(row.map_err(|e|e.to_string())?);}Ok(out)
@@ -187,7 +194,7 @@ pub fn events(db:&Connection)->Result<Vec<serde_json::Value>,String>{
  }
  #[test]fn retained_old_samples_and_events_are_not_hidden_by_display_limits(){
   let db=Connection::open_in_memory().unwrap();
-  db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
+  db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT,primary_confirmed INTEGER);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
   for i in 0..1601{
    db.execute("INSERT INTO samples(at,five_hour) VALUES(?1,?2)",params!["2026-12-15T00:00:00Z",i as f64]).unwrap();
   }
@@ -197,7 +204,7 @@ pub fn events(db:&Connection)->Result<Vec<serde_json::Value>,String>{
  }
  #[test]fn history_is_chronological_not_insertion_order(){
   let db=Connection::open_in_memory().unwrap();
-  db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT);").unwrap();
+  db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT,primary_confirmed INTEGER);").unwrap();
   db.execute("INSERT INTO samples(at,five_hour) VALUES(?1,?2)",params!["2026-10-22T16:00:00+00:00",30.]).unwrap();
   db.execute("INSERT INTO samples(at,five_hour) VALUES(?1,?2)",params!["2026-10-22T15:00:00+00:00",20.]).unwrap();
   let rows=history(&db).unwrap();
@@ -206,7 +213,7 @@ pub fn events(db:&Connection)->Result<Vec<serde_json::Value>,String>{
  }
  #[test]fn roundtrip(){
   let db=Connection::open_in_memory().unwrap();
-  db.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
+  db.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT,primary_confirmed INTEGER);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
   let s=get_settings(&db);save_settings(&db,&s).unwrap();assert_eq!(get_settings(&db).sampling_minutes,10);
   add_sample(&db,Some(27.),Some(45.),None,None).unwrap();assert_eq!(history(&db).unwrap().len(),1);
   event(&db,"test","測試").unwrap();assert_eq!(events(&db).unwrap().len(),1);

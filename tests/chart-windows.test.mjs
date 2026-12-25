@@ -169,3 +169,18 @@ test("event-confirmed Android window uses the server reset, not the delayed veri
  const actual=eventConfirmedFiveHourWindows(events,[],start+5*60000);
  assert.equal(actual[0].start,start);assert.equal(actual[0].end,reset);
 });
+
+test("peer-confirmed historical zero-used samples retain the real active window",()=>{
+ const at=Date.parse("2026-12-25T06:00:00+08:00"),end=at+FIVE_HOUR_MS;
+ const rows=[
+  {at:iso(at+10*60_000),five_hour:0,five_reset:iso(end),primary_confirmed:true,weekly:17},
+  {at:iso(at+20*60_000),five_hour:0,five_reset:iso(end),primary_confirmed:true,weekly:17}
+ ];
+ const windows=actualFiveHourWindows(rows);
+ assert.equal(windows.length,1);
+ assert.equal(windows[0].start,at);
+ const lines=historyObservationLines(rows,windows,at,end,10);
+ assert.deepEqual(lines.active.map(row=>row[1]),[100,100]);
+ assert.deepEqual(lines.idle.map(row=>row[1]),[null,null]);
+ assert.equal(actualFiveHourWindows(rows.map(row=>({...row,primary_confirmed:false}))).length,0);
+});

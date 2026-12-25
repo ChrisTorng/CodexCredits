@@ -109,6 +109,8 @@ public final class LegacyBridge {
     }
 
     @Keep public static String syncStatus(Context c){return DeviceSync.status(c);}
+    @Keep public static String syncNow(Context c){return DeviceSync.syncNow(c);}
+    @Keep public static String syncHistory(Context c,String payload){return DeviceSync.syncHistory(c,payload);}
     @Keep public static String syncConfigure(Context c,String payload){return DeviceSync.configure(c,payload);}
     @Keep public static String syncDisable(Context c){return DeviceSync.disable(c);}
     @Keep public static String nativeTrigger(Context c){
@@ -131,7 +133,7 @@ public final class LegacyBridge {
     public static String nativeUsage(Context c){
         try {
             CodexClient cli=new CodexClient(c);
-            if(!DeviceSync.follower(c)){
+            if(DeviceSync.beforeForeground(c)||Scheduler.snapshot(c).lastCheckMs<=0){
                 Scheduler.observeForegroundQuota(c,cli,cli.getQuota());
                 DeviceSync.afterSample(c);
             }
@@ -231,6 +233,7 @@ public final class LegacyBridge {
             e.putString("scheduler_mode",legacyMode);
             e.remove("scheduler_enabled");
             e.putInt("sample_interval_minutes",s.optInt("sampling_minutes",10));
+            e.putInt("history_retention_days",Math.max(1,Math.min(3650,s.optInt("retention_days",8))));
             e.putString("theme_mode",s.optString("theme","system"));
             e.putBoolean("android_notifications_enabled",s.optBoolean("native_notify_enabled",true));
             e.putString("ntfy_url",s.optString("ntfy_topic",""));

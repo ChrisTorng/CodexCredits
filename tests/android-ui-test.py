@@ -1,6 +1,7 @@
 """Offline browser regression: Android-sized UI and mocked Tauri IPC.
 No real login credentials, network authentication or quota reset is used."""
 from functools import partial
+import os
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -48,7 +49,7 @@ mock = r"""
 """
 try:
     with sync_playwright() as pw:
-        browser=pw.chromium.launch()
+        browser=pw.chromium.launch(**({"executable_path": os.environ["TEST_CHROMIUM_PATH"]} if os.environ.get("TEST_CHROMIUM_PATH") else {}))
         page=browser.new_page(viewport={"width":360,"height":780},user_agent="Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/134 Mobile Safari/537.36",has_touch=True)
         errors=[]
         page.on("pageerror", lambda e: errors.append(str(e)))
@@ -90,6 +91,10 @@ try:
         }""")
         assert 2<=page.locator(".history-chart canvas").count()<=5
         assert page.locator(".history-chart").first.locator("canvas").count()==0
+        expect(page.locator("#history-rail")).to_be_visible()
+        bottom_thumb=page.locator("#history-thumb").bounding_box()["y"]
+        rail=page.locator("#history-rail").bounding_box()
+        assert bottom_thumb>rail["y"]+rail["height"]*.5
         pos=page.locator("#history-scroll").bounding_box()
         old=page.locator("#history-scroll").evaluate("e=>e.scrollTop")
         session=page.context.new_cdp_session(page)
@@ -103,6 +108,8 @@ try:
         page.wait_for_function("(old)=>document.getElementById('history-scroll').scrollTop<old-15",arg=old)
         page.locator("#history-scroll").evaluate("e=>e.scrollTop=0")
         expect(page.locator(".history-chart").first.locator("canvas").first).to_be_visible()
+        expect(page.locator("#history-rail")).to_be_visible()
+        assert page.locator("#history-thumb").bounding_box()["y"]<bottom_thumb-10
         page.wait_for_function("()=>!document.querySelector('.history-chart:last-child canvas')")
         assert page.locator(".history-chart canvas").count()<=5
         page.evaluate("window.dispatchEvent(new Event('focus'))")

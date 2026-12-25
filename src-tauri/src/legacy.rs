@@ -105,13 +105,13 @@ pub fn import(db:&Connection)->Result<bool,String>{
         if let Some(rows)=old_samples.as_array(){
             for v in rows{
                 let Some(at_ms)=v.get("at").and_then(Value::as_i64)else{continue};
-                if at_ms<cutover{continue;}
+                if at_ms<cutover&&v.get("sync_origin").and_then(Value::as_bool)!=Some(true){continue;}
                 let Some(at)=as_date(at_ms)else{continue};
                 let five=used_percent(v,"p");
                 let weekly=used_percent(v,"w");
                 let reset=|key:&str|v.get(key).and_then(Value::as_i64).and_then(as_date);
-                db.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset) VALUES(?1,?2,?3,?4,?5)",
-                    params![at,five,weekly,reset("pr"),reset("wr")]).map_err(|e|e.to_string())?;
+                db.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset,primary_confirmed) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![at,five,weekly,reset("pr"),reset("wr"),v.get("pc").and_then(Value::as_bool)]).map_err(|e|e.to_string())?;
             }
         }
         if let Some(events)=old_events.as_array(){
@@ -148,16 +148,19 @@ pub fn sync_native(db:&Connection)->Result<(),String>{
         if let Some(rows)=old_samples.as_array(){
             for v in rows {
                 let Some(at_ms)=v.get("at").and_then(Value::as_i64)else{continue};
-                if at_ms<cutover{continue;}
+                if at_ms<cutover&&v.get("sync_origin").and_then(Value::as_bool)!=Some(true){continue;}
                 let Some(at)=as_date(at_ms)else{continue};
                 let five=used_percent(v,"p");
                 let weekly=used_percent(v,"w");
                 let reset=|key:&str|v.get(key).and_then(Value::as_i64).and_then(as_date);
-                db.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset)
-                    SELECT ?1,?2,?3,?4,?5
+                db.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset,primary_confirmed)
+                    SELECT ?1,?2,?3,?4,?5,?6
                     WHERE NOT EXISTS(SELECT 1 FROM samples WHERE at=?1)",
-                    params![at,five,weekly,reset("pr"),reset("wr")])
+                    params![at,five,weekly,reset("pr"),reset("wr"),v.get("pc").and_then(Value::as_bool)])
                     .map_err(|e|e.to_string())?;
+                if let Some(confirmed)=v.get("pc").and_then(Value::as_bool){
+                    db.execute("UPDATE samples SET primary_confirmed=?2 WHERE at=?1 AND (primary_confirmed IS NULL OR (?2=1 AND primary_confirmed=0))",params![at,confirmed]).map_err(|e|e.to_string())?;
+                }
             }
         }
         if let Some(rows)=old_events.as_array(){
@@ -180,6 +183,30 @@ pub fn sync_native(db:&Connection)->Result<(),String>{
     if done.is_ok(){db.execute_batch("COMMIT").map_err(|e|e.to_string())?}
     else{let _=db.execute_batch("ROLLBACK");}
     done
+}
+/// Recover samples formerly retained only by the Rust cache after native's
+/// old 1,600-sample cap. The authenticated native account's scope boundary
+/// and the sample-format cutover are both required; never guess attribution.
+pub fn android_history_for_sync(db:&Connection,history_since_ms:i64,retention_days:i64)->Result<Vec<Value>,String>{
+    let Some(cutover)=storage::get_meta(db,"android_quota_cutover_ms_v2").and_then(|v|v.parse::<i64>().ok()) else{return Ok(Vec::new())};
+    let retain_since=(Utc::now()-chrono::Duration::days(retention_days.clamp(1,3650))).timestamp_millis();
+    let since=history_since_ms.max(cutover).max(retain_since);
+    let mut stmt=db.prepare("SELECT at,five_hour,weekly,five_reset,weekly_reset,primary_confirmed FROM samples ORDER BY julianday(at),id").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<f64>>(1)?,r.get::<_,Option<f64>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<bool>>(5)?))).map_err(|e|e.to_string())?;
+    let mut records=Vec::new();
+    for row in rows{
+      let (at,five,weekly,freset,wreset,confirmed)=row.map_err(|e|e.to_string())?;
+      let Ok(at)=DateTime::parse_from_rfc3339(&at).map(|v|v.timestamp_millis())else{continue};
+      if at<since{continue}
+      // Native legacy observations have both values; do not convert a missing
+      // remote value into a fabricated zero while recovering SQLite samples.
+      let (Some(five),Some(weekly))=(five,weekly)else{continue};
+      if !five.is_finite()||!weekly.is_finite()||!(0.0..=100.0).contains(&five)||!(0.0..=100.0).contains(&weekly){continue}
+      let reset=|value:Option<String>|value.as_deref().and_then(|v|DateTime::parse_from_rfc3339(v).ok()).map(|v|v.timestamp());
+      records.push(json!({"type":"sample","at":at,"primaryUsed":five,"weeklyUsed":weekly,"primaryConfirmed":confirmed.unwrap_or(false),
+        "primaryReset":reset(freset),"weeklyReset":reset(wreset),"bankedCount":null}));
+    }
+    Ok(records)
 }
 #[cfg(test)]mod tests{
     use super::*;

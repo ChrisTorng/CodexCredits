@@ -17,9 +17,11 @@ struct Keys { auth:String, room:String, data:[u8;32] }
 pub struct Status {
     enabled:bool, endpoint:String, paired:bool, role:String,
     leader:Option<String>, updated_at:Option<i64>, error:Option<String>, version:String,
+    leader_expires_at:Option<i64>, uploaded:usize, downloaded:usize,
+    backlog:usize, has_more:bool, history_complete:bool,
 }
 impl Default for Status {
-    fn default()->Self{Self{enabled:false,endpoint:String::new(),paired:false,role:"disabled".into(),leader:None,updated_at:None,error:None,version:env!("CARGO_PKG_VERSION").into()}}
+    fn default()->Self{Self{enabled:false,endpoint:String::new(),paired:false,role:"disabled".into(),leader:None,updated_at:None,error:None,version:env!("CARGO_PKG_VERSION").into(),leader_expires_at:None,uploaded:0,downloaded:0,backlog:0,has_more:false,history_complete:false}}
 }
 #[derive(Default)]
 pub struct Runtime {
@@ -69,10 +71,19 @@ pub fn status(s:&State)->Status{
     let cfg=config(s);
     let mut st=s.sync.lock().unwrap().status.clone();
     if let Some(c)=cfg {
-        st.enabled=true;st.endpoint=c.endpoint;
+        st.enabled=true;st.endpoint=c.endpoint.clone();
         st.paired=oauth::local_account_id().ok().is_some_and(|account|c.account_tag==account_tag(&account));
-        if !st.paired {st.role="offline".into();st.leader=None;st.updated_at=None;st.error=None;}
-        else if st.role=="disabled"{st.role="offline".into()}
+        if !st.paired {st.role="offline".into();st.leader=None;st.updated_at=None;st.error=None;st.leader_expires_at=None;st.history_complete=false;}
+        else {
+            let db=s.db.lock().unwrap();
+            if let Ok(count)=outbox_count(&db,&c){st.backlog=count;}
+            let pending=storage::get_meta(&db,&format!("device_sync_history_backfill_v2:{}",c.room)).is_none()||st.backlog>0;
+            st.has_more |= pending;
+            st.history_complete &= !pending;
+            if st.role=="disabled"||st.leader_expires_at.is_none_or(|expiry|expiry<=now()){
+                st.role="offline".into();st.leader=None;st.leader_expires_at=None;st.history_complete=false;
+            }
+        }
     }
     else{st=Status::default()}
     st
@@ -109,8 +120,8 @@ fn sample_record(at:i64,five:Option<f64>,weekly:Option<f64>,freset:Option<i64>,w
 fn queue(db:&Connection,room:&str,key:&Keys,record:&Value)->Result<(),String>{
     let id=key.id(&identity(record)?);
     // Store only encrypted payload in the local durable outbox.
-    let cipher=key.seal(record)?;
     if db.execute("INSERT OR IGNORE INTO sync_seen(room,id) VALUES(?1,?2)",params![room,id]).map_err(|_|"同步紀錄索引失敗")?==0{return Ok(())}
+    let cipher=key.seal(record)?;
     db.execute("INSERT OR IGNORE INTO sync_outbox(room,id,body) VALUES(?1,?2,?3)",params![room,id,cipher]).map_err(|_|"同步待傳紀錄儲存失敗")?;
     Ok(())
 }
@@ -124,7 +135,7 @@ pub fn sample(s:&State,account:Option<&str>,usage:&api::Usage)->Result<(),String
         usage.five_reset.as_deref().and_then(sec),usage.weekly_reset.as_deref().and_then(sec),usage.primary_confirmed,banked);
     let db=s.db.lock().unwrap();setup_db(&db)?;
     let tx=db.unchecked_transaction().map_err(|_|"同步採樣交易失敗")?;
-    tx.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset) VALUES(?1,?2,?3,?4,?5)",params![usage.checked_at,usage.five_hour,usage.weekly,usage.five_reset,usage.weekly_reset]).map_err(|_|"採樣儲存失敗")?;
+    tx.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset,primary_confirmed) VALUES(?1,?2,?3,?4,?5,?6)",params![usage.checked_at,usage.five_hour,usage.weekly,usage.five_reset,usage.weekly_reset,usage.primary_confirmed]).map_err(|_|"採樣儲存失敗")?;
     let rowid=tx.last_insert_rowid();
     tx.execute("INSERT OR REPLACE INTO sync_provenance(kind,rowid_value,room,imported) VALUES('sample',?1,?2,0)",params![rowid,c.room]).map_err(|_|"同步索引失敗")?;
     queue(&tx,&c.room,&key,&r)?;
@@ -135,7 +146,7 @@ pub fn local_sample(s:&State,account:Option<&str>,usage:&api::Usage)->Result<(),
  if account.is_none(){return storage::add_sample(&db,usage.five_hour,usage.weekly,usage.five_reset.as_deref(),usage.weekly_reset.as_deref())}
  setup_db(&db)?;
  let tx=db.unchecked_transaction().map_err(|_|"本機採樣交易失敗")?;
- tx.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset) VALUES(?1,?2,?3,?4,?5)",params![usage.checked_at,usage.five_hour,usage.weekly,usage.five_reset,usage.weekly_reset]).map_err(|_|"採樣儲存失敗")?;
+ tx.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset,primary_confirmed) VALUES(?1,?2,?3,?4,?5,?6)",params![usage.checked_at,usage.five_hour,usage.weekly,usage.five_reset,usage.weekly_reset,usage.primary_confirmed]).map_err(|_|"採樣儲存失敗")?;
  tx.execute("INSERT OR REPLACE INTO sync_provenance(kind,rowid_value,room,imported) VALUES('sample',?1,?2,0)",params![tx.last_insert_rowid(),account_tag(account.unwrap())]).map_err(|_|"同步索引失敗")?;
  tx.commit().map_err(|_|"採樣交易失敗".into())
 }
@@ -181,24 +192,28 @@ fn tag_legacy_history(db:&Connection,owner:&str)->Result<(),String>{
     tx.execute("INSERT OR IGNORE INTO sync_provenance(kind,rowid_value,room,imported) SELECT 'event',id,?1,0 FROM events",params![owner]).map_err(|_|"歷程帳號索引失敗")?;
     tx.commit().map_err(|_|"歷程交易失敗".into())
 }
-fn history(db:&Connection,c:&Config,k:&Keys)->Result<(),String>{
+fn history(db:&Connection,c:&Config,k:&Keys,include_unscoped:bool)->Result<(),String>{
     let tx=db.unchecked_transaction().map_err(|_|"歷程交易失敗")?;
     // Legacy rows can be included only by the explicit account confirmation.
     // Never re-export records imported from another device or another account.
     {
-      let mut stmt=tx.prepare("SELECT id,at,five_hour,weekly,five_reset,weekly_reset FROM samples s WHERE NOT EXISTS(SELECT 1 FROM sync_provenance p WHERE p.kind='sample' AND p.rowid_value=s.id AND ((p.room!=?1 AND p.room!=?2) OR p.imported=1))").map_err(|_|"歷程讀取失敗")?;
-      let rows=stmt.query_map(params![c.room,c.account_tag],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<f64>>(2)?,r.get::<_,Option<f64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?))).map_err(|_|"歷程讀取失敗")?;
+      let mut stmt=tx.prepare("SELECT id,at,five_hour,weekly,five_reset,weekly_reset,primary_confirmed FROM samples s WHERE
+        EXISTS(SELECT 1 FROM sync_provenance p WHERE p.kind='sample' AND p.rowid_value=s.id AND p.room IN (?1,?2) AND p.imported=0)
+        OR (?3=1 AND NOT EXISTS(SELECT 1 FROM sync_provenance p WHERE p.kind='sample' AND p.rowid_value=s.id))").map_err(|_|"歷程讀取失敗")?;
+      let rows=stmt.query_map(params![c.room,c.account_tag,include_unscoped],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<f64>>(2)?,r.get::<_,Option<f64>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,Option<bool>>(6)?))).map_err(|_|"歷程讀取失敗")?;
       for row in rows{
-       let (rowid,at,five,weekly,freset,wreset)=row.map_err(|_|"歷程讀取失敗")?;
+       let (rowid,at,five,weekly,freset,wreset,confirmed)=row.map_err(|_|"歷程讀取失敗")?;
        let Some(at)=ms(&at)else{continue};
-       let r=sample_record(at,five,weekly,freset.as_deref().and_then(sec),wreset.as_deref().and_then(sec),false,None);
+       let r=sample_record(at,five,weekly,freset.as_deref().and_then(sec),wreset.as_deref().and_then(sec),confirmed.unwrap_or(false),None);
        queue(&tx,&c.room,k,&r)?;
        tx.execute("INSERT OR IGNORE INTO sync_provenance(kind,rowid_value,room,imported) VALUES('sample',?1,?2,0)",params![rowid,c.room]).map_err(|_|"同步索引失敗")?;
       }
     }
     {
-      let mut stmt=tx.prepare("SELECT id,at,kind,detail FROM events e WHERE NOT EXISTS(SELECT 1 FROM sync_provenance p WHERE p.kind='event' AND p.rowid_value=e.id AND ((p.room!=?1 AND p.room!=?2) OR p.imported=1))").map_err(|_|"歷程讀取失敗")?;
-      let rows=stmt.query_map(params![c.room,c.account_tag],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).map_err(|_|"歷程讀取失敗")?;
+      let mut stmt=tx.prepare("SELECT id,at,kind,detail FROM events e WHERE
+        EXISTS(SELECT 1 FROM sync_provenance p WHERE p.kind='event' AND p.rowid_value=e.id AND p.room IN (?1,?2) AND p.imported=0)
+        OR (?3=1 AND NOT EXISTS(SELECT 1 FROM sync_provenance p WHERE p.kind='event' AND p.rowid_value=e.id))").map_err(|_|"歷程讀取失敗")?;
+      let rows=stmt.query_map(params![c.room,c.account_tag,include_unscoped],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).map_err(|_|"歷程讀取失敗")?;
       for row in rows{
        let (rowid,at,kind,label)=row.map_err(|_|"歷程讀取失敗")?;
        let Some(at)=ms(&at)else{continue};
@@ -209,6 +224,16 @@ fn history(db:&Connection,c:&Config,k:&Keys)->Result<(),String>{
       }
     }
     tx.commit().map_err(|_|"歷程交易失敗".into())
+}
+fn backfill_known_history(db:&Connection,c:&Config,k:&Keys)->Result<(),String>{
+    let marker=format!("device_sync_history_backfill_v2:{}",c.room);
+    if storage::get_meta(db,&marker).is_none() {
+        // Upgrade a previous pairing: recover account-attributed history only.
+        // Never claim unknown legacy records automatically.
+        history(db,c,k,false)?;
+        storage::set_meta(db,&marker,Some("done"))?;
+    }
+    Ok(())
 }
 pub async fn configure(s:&State,endpoint:String,code:String,include_history:bool)->Result<Status,String>{
     let _action=s.action.lock().await;
@@ -235,16 +260,19 @@ pub async fn configure(s:&State,endpoint:String,code:String,include_history:bool
       // Existing unscoped rows are never reassigned to a later account.
       let owner=previous_tag.as_deref().unwrap_or(&c.account_tag);
       tag_legacy_history(&db,owner)?;
-      if include_history {history(&db,&c,&k)?;}
+      if include_history {history(&db,&c,&k,true)?;}
+      // Explicitly newly paired devices may decline earlier local history.
+      // Do not let the upgrade-only repair override that choice.
+      storage::set_meta(&db,&format!("device_sync_history_backfill_v2:{}",c.room),Some("done"))?;
       storage::save_cached(&db,META,&c)?;
     }
     invalidate(s);
     drop(_sync);
-    exchange(s).await?;
+    drain(s,true).await?;
     if leader(s){
       // Fresh account observation is required before publishing an initial snapshot.
       let _=super::refresh_internal(s,true).await;
-      let _=exchange(s).await;
+      let _=drain(s,true).await;
     }
     Ok(status(s))
 }
@@ -254,9 +282,14 @@ pub async fn disable(s:&State)->Result<Status,String> {
     storage::set_meta(&s.db.lock().unwrap(),META,None)?;
     let _=secret()?.delete_credential();invalidate(s);Ok(status(s))
 }
-async fn post(c:&Config,k:&Keys,path:&str,mut body:Value)->Result<Value,String>{
+fn sync_client()->Result<reqwest::Client,String>{
+    reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"同步連線無法建立".into())
+}
+async fn post(c:&Config,k:&Keys,path:&str,body:Value)->Result<Value,String>{
+    post_with_client(&sync_client()?,c,k,path,body).await
+}
+async fn post_with_client(client:&reqwest::Client,c:&Config,k:&Keys,path:&str,mut body:Value)->Result<Value,String>{
     body["room"]=json!(c.room);body["device"]=json!(c.device);body["platform"]=json!("desktop");
-    let client=reqwest::Client::builder().timeout(std::time::Duration::from_secs(12)).redirect(reqwest::redirect::Policy::none()).build().map_err(|_|"同步連線無法建立")?;
     let res=client.post(format!("{}/v1/{path}",c.endpoint)).bearer_auth(&k.auth).json(&body).send().await.map_err(|_|"同步連線失敗")?;
     if !res.status().is_success(){return Err(format!("同步服務 HTTP {}",res.status().as_u16()))}
     res.json().await.map_err(|_|"同步回應格式錯誤".into())
@@ -301,7 +334,8 @@ fn apply_snapshot(s:&State,v:&Value,takeover:bool)->Result<(),String>{
     Ok(())
 }
 fn unresolved(action:&Value)->bool{action.is_object()&&!matches!(action["status"].as_str(),Some("confirmed"|"not_sent"))}
-fn apply_records(db:&Connection,c:&Config,k:&Keys,records:&[Value],cursor:i64,outgoing:&[Value])->Result<(),String>{
+fn apply_records(db:&Connection,c:&Config,k:&Keys,records:&[Value],cursor:i64,outgoing:&[Value])->Result<usize,String>{
+    let mut imported=0;
     let tx=db.unchecked_transaction().map_err(|_|"同步歷程交易失敗")?;
     for envelope in records{
       let id=envelope["id"].as_str().ok_or("同步紀錄 ID 錯誤")?;
@@ -310,27 +344,33 @@ fn apply_records(db:&Connection,c:&Config,k:&Keys,records:&[Value],cursor:i64,ou
       if tx.execute("INSERT OR IGNORE INTO sync_seen(room,id) VALUES(?1,?2)",params![c.room,id]).map_err(|_|"同步紀錄索引失敗")?==0{continue}
       let at=chrono::DateTime::from_timestamp_millis(record["at"].as_i64().ok_or("同步紀錄時間錯誤")?).ok_or("同步紀錄時間錯誤")?.to_rfc3339();
       if record["type"]=="sample"{
-        tx.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset) VALUES(?1,?2,?3,?4,?5)",params![at,record["primaryUsed"].as_f64(),record["weeklyUsed"].as_f64(),iso(record["primaryReset"].as_i64()),iso(record["weeklyReset"].as_i64())]).map_err(|_|"同步採樣寫入失敗")?;
+        tx.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset,primary_confirmed) VALUES(?1,?2,?3,?4,?5,?6)",params![at,record["primaryUsed"].as_f64(),record["weeklyUsed"].as_f64(),iso(record["primaryReset"].as_i64()),iso(record["weeklyReset"].as_i64()),record["primaryConfirmed"].as_bool()]).map_err(|_|"同步採樣寫入失敗")?;
       }else{
         tx.execute("INSERT INTO events(at,kind,detail) VALUES(?1,?2,?3)",params![at,record["eventType"].as_str(),record["label"].as_str()]).map_err(|_|"同步事件寫入失敗")?;
       }
       tx.execute("INSERT OR REPLACE INTO sync_provenance(kind,rowid_value,room,imported) VALUES(?1,?2,?3,1)",params![record["type"].as_str(),tx.last_insert_rowid(),c.room]).map_err(|_|"同步索引失敗")?;
+      imported+=1;
     }
     for record in outgoing{tx.execute("DELETE FROM sync_outbox WHERE room=?1 AND id=?2",params![c.room,record["id"].as_str()]).map_err(|_|"同步佇列清理失敗")?;}
     tx.execute("INSERT INTO sync_cursor(room,seq) VALUES(?1,?2) ON CONFLICT(room) DO UPDATE SET seq=max(seq,excluded.seq)",params![c.room,cursor]).map_err(|_|"同步游標儲存失敗")?;
-    tx.commit().map_err(|_|"同步交易失敗".into())
+    tx.commit().map_err(|_|"同步交易失敗")?;
+    Ok(imported)
 }
-async fn exchange_inner(s:&State)->Result<bool,String>{
-    let access=oauth::valid_access().await?;
-    let (c,k)=session(s,access.account_id.as_deref())?;
-    let (after,outgoing)={
-      let db=s.db.lock().unwrap();setup_db(&db)?;
-      let after=db.query_row("SELECT seq FROM sync_cursor WHERE room=?1",params![c.room],|r|r.get::<_,i64>(0)).unwrap_or(0);
-      let mut stmt=db.prepare("SELECT id,body FROM sync_outbox WHERE room=?1 ORDER BY rowid LIMIT 50").map_err(|_|"同步佇列讀取失敗")?;
-      let rows=stmt.query_map(params![c.room],|r|Ok(json!({"id":r.get::<_,String>(0)?,"cipher":r.get::<_,String>(1)?}))).map_err(|_|"同步佇列讀取失敗")?;
-      let out=rows.collect::<Result<Vec<_>,_>>().map_err(|_|"同步佇列讀取失敗")?;
-      (after,out)
-    };
+#[derive(Default)]
+struct DrainProgress {uploaded:usize,downloaded:usize}
+struct Page {leader:bool,more:bool,snapshot_retry:bool,action:Value}
+fn outbox_count(db:&Connection,c:&Config)->Result<usize,String>{
+    db.query_row("SELECT count(*) FROM sync_outbox WHERE room=?1",params![c.room],|r|r.get::<_,usize>(0)).map_err(|_|"同步佇列讀取失敗".into())
+}
+fn next_batch(db:&Connection,c:&Config)->Result<(i64,Vec<Value>),String>{
+    let after=db.query_row("SELECT seq FROM sync_cursor WHERE room=?1",params![c.room],|r|r.get::<_,i64>(0)).unwrap_or(0);
+    let mut stmt=db.prepare("SELECT id,body FROM sync_outbox WHERE room=?1 ORDER BY rowid LIMIT 100").map_err(|_|"同步佇列讀取失敗")?;
+    let rows=stmt.query_map(params![c.room],|r|Ok(json!({"id":r.get::<_,String>(0)?,"cipher":r.get::<_,String>(1)?}))).map_err(|_|"同步佇列讀取失敗")?;
+    let out=rows.collect::<Result<Vec<_>,_>>().map_err(|_|"同步佇列讀取失敗")?;
+    Ok((after,out))
+}
+async fn exchange_page(s:&State,c:&Config,k:&Keys,client:&reqwest::Client,progress:&mut DrainProgress)->Result<Page,String>{
+    let (after,outgoing)=next_batch(&s.db.lock().unwrap(),c)?;
     let (epoch,version,last_snapshot,owned,fresh_sample)={
       let r=s.sync.lock().unwrap();(r.epoch,r.snapshot_version,r.last_snapshot.clone(),r.room.as_deref()==Some(&c.room),r.fresh_sample)
     };
@@ -341,39 +381,83 @@ async fn exchange_inner(s:&State)->Result<bool,String>{
         body["snapshot"]=json!({"epoch":epoch,"version":version,"cipher":k.seal(&portable)?});
       }
     }
-    let reply=post(&c,&k,"exchange",body).await?;
+    let sent_snapshot=body.get("snapshot").is_some();
+    let reply=post_with_client(client,c,k,"exchange",body).await?;
     let leader=reply["is_leader"].as_bool().ok_or("同步領導狀態錯誤")?;
     let epoch_new=reply["leader"]["epoch"].as_i64();
     let snapshot=reply["snapshot"].as_object();
     let version_new=snapshot.and_then(|v|v.get("version")).and_then(Value::as_i64).unwrap_or(0);
     let cursor=reply["cursor"].as_i64().ok_or("同步游標錯誤")?;
     if cursor<after{return Err("同步游標倒退".into())}
-    apply_records(&s.db.lock().unwrap(),&c,&k,reply["records"].as_array().ok_or("同步紀錄格式錯誤")?,cursor,&outgoing)?;
+    let (imported,backlog)={
+      let db=s.db.lock().unwrap();
+      let imported=apply_records(&db,c,k,reply["records"].as_array().ok_or("同步紀錄格式錯誤")?,cursor,&outgoing)?;
+      (imported,outbox_count(&db,c)?)
+    };
+    progress.uploaded+=outgoing.len();
+    progress.downloaded+=imported;
+    let more=reply["more"].as_bool().ok_or("同步分頁格式錯誤")?||backlog>0;
     let takeover=leader&&(!owned||epoch!=epoch_new);
     if (takeover||version_new>version)&&snapshot.is_some(){
       let v=k.open(reply["snapshot"]["cipher"].as_str().ok_or("同步狀態格式錯誤")?)?;
       apply_snapshot(s,&v,takeover||!leader)?;
     }
+    let snapshot_retry=leader&&fresh_sample&&portable["usage"].is_object()&&(takeover||(sent_snapshot&&reply["snapshot_accepted"]==false));
     {
       let mut r=s.sync.lock().unwrap();r.room=Some(c.room.clone());r.epoch=if leader{epoch_new}else{None};r.snapshot_version=version_new;
       r.last_snapshot=if takeover||reply["snapshot_accepted"]==false{None}else{Some(portable)};
       if leader{r.grace_deadline=None;}
-      r.status=Status{enabled:true,endpoint:c.endpoint.clone(),paired:true,role:if leader{"leader"}else{"follower"}.into(),leader:reply["leader"]["platform"].as_str().map(str::to_owned),updated_at:Some(now()),error:None,version:env!("CARGO_PKG_VERSION").into()};
+      // Translate server-clock lease into local epoch time (still advisory).
+      let lease=reply["leader"]["expires_at"].as_i64().zip(reply["server_time"].as_i64()).map(|(expiry,server)|now()+(expiry-server).clamp(0,300));
+      let leader_platform=reply["leader"]["platform"].as_str().and_then(|v|match v{"desktop"=>Some("desktop"),"mobile"=>Some("android"),_=>None}).map(str::to_owned);
+      r.status=Status{enabled:true,endpoint:c.endpoint.clone(),paired:true,role:if leader{"leader"}else{"follower"}.into(),leader:leader_platform,updated_at:Some(now()),error:None,version:env!("CARGO_PKG_VERSION").into(),
+        leader_expires_at:lease,uploaded:progress.uploaded,downloaded:progress.downloaded,backlog,has_more:more,history_complete:!more};
     }
-    if leader && unresolved(&reply["action"]){verify_pending(s,&c,&k,&reply["action"]).await?;}
-    Ok(leader)
+    Ok(Page{leader,more,snapshot_retry,action:reply["action"].clone()})
 }
-pub async fn exchange(s:&State)->Result<bool,String>{
+async fn drain_inner(s:&State,foreground:bool)->Result<bool,String>{
+    // No OpenAI network request is required to exchange the existing paired
+    // account's encrypted records. Quota verification can fail independently.
+    let account=oauth::local_account_id()?;
+    let (c,k)=session(s,Some(&account))?;
+    {
+        let db=s.db.lock().unwrap();
+        setup_db(&db)?;
+        backfill_known_history(&db,&c,&k)?;
+    }
+    let client=sync_client()?;
+    let start=std::time::Instant::now();
+    // Foreground catches up an existing large history in one press; the
+    // regular heartbeat also drains a few pages rather than one per alarm.
+    let max_pages=if foreground{40}else{4};
+    let budget=std::time::Duration::from_secs(if foreground{30}else{8});
+    let mut progress=DrainProgress::default();
+    let mut page=exchange_page(s,&c,&k,&client,&mut progress).await?;
+    for _ in 1..max_pages{
+        if !(page.more||page.snapshot_retry)||start.elapsed()>=budget{break}
+        page=exchange_page(s,&c,&k,&client,&mut progress).await?;
+    }
+    // Don't make one official verification request for every history page.
+    if page.leader&&unresolved(&page.action){let _=verify_pending(s,&c,&k,&page.action).await;}
+    Ok(page.leader)
+}
+async fn drain(s:&State,foreground:bool)->Result<bool,String>{
     let _guard=s.sync_io.lock().await;
     if !enabled(s){return Ok(true)}
     let _update=s.updating.lock().await;
-    let result=exchange_inner(s).await;
-    if let Err(e)=&result{let mut r=s.sync.lock().unwrap();r.epoch=None;r.status.role="offline".into();r.status.error=Some(e.clone());}
+    let result=drain_inner(s,foreground).await;
+    if let Err(e)=&result{
+      let mut r=s.sync.lock().unwrap();r.epoch=None;
+      r.status.role="offline".into();r.status.leader=None;r.status.leader_expires_at=None;
+      r.status.history_complete=false;r.status.error=Some(e.clone());
+    }
     result
 }
+pub async fn exchange(s:&State)->Result<bool,String>{drain(s,false).await}
+pub async fn sync_now(s:&State)->Status{let _=drain(s,true).await;status(s)}
 pub fn leader(s:&State)->bool{
     // Offline/local mode is permitted: the relay is advisory only.
-    !enabled(s)||{let r=s.sync.lock().unwrap();r.status.role!="follower"||r.status.updated_at.is_none_or(|t|now()-t>=240)}
+    !enabled(s)||{let r=s.sync.lock().unwrap();r.status.role!="follower"||r.status.leader_expires_at.is_none_or(|expiry|expiry<=now())}
 }
 pub fn may_run(s:&State)->bool{
     if leader(s){return true}
@@ -445,7 +529,7 @@ mod tests{
     }
     #[test]fn history_is_account_bound_and_import_is_idempotent(){
         let db=Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
+        db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT,primary_confirmed INTEGER);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
         setup_db(&db).unwrap();
         let k=Keys::derive("one",&"ab".repeat(32));let other=Keys::derive("two",&"ab".repeat(32));
         let c=Config{endpoint:"https://example.com".into(),room:k.room.clone(),device:"desktop1".into(),account_tag:account_tag("one")};
@@ -458,20 +542,81 @@ mod tests{
         db.execute("INSERT INTO samples(at,five_hour) VALUES('2026-12-20T00:00:00Z',3)",[]).unwrap();
         db.execute("INSERT INTO sync_provenance(kind,rowid_value,room,imported) VALUES('sample',?1,?2,0)",params![db.last_insert_rowid(),other.room]).unwrap();
         db.execute("INSERT INTO samples(at,five_hour) VALUES('2026-12-21T00:00:00Z',7)",[]).unwrap();
-        history(&db,&c,&k).unwrap();
+        history(&db,&c,&k,true).unwrap();
         assert_eq!(db.query_row("SELECT count(*) FROM sync_outbox",[],|r|r.get::<_,i64>(0)).unwrap(),1);
-        history(&db,&c,&k).unwrap();assert_eq!(db.query_row("SELECT count(*) FROM sync_outbox",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        history(&db,&c,&k,true).unwrap();assert_eq!(db.query_row("SELECT count(*) FROM sync_outbox",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     }
     #[test]fn same_code_different_account_does_not_export_previous_legacy_history(){
         let db=Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);INSERT INTO samples(at,five_hour) VALUES('2026-12-20T00:00:00Z',12);").unwrap();
+        db.execute_batch("CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT,primary_confirmed INTEGER);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);INSERT INTO samples(at,five_hour) VALUES('2026-12-20T00:00:00Z',12);").unwrap();
         setup_db(&db).unwrap();
         tag_legacy_history(&db,&account_tag("one")).unwrap();
         let k=Keys::derive("two",&"ab".repeat(32));
         let c=Config{endpoint:"https://example.com".into(),room:k.room.clone(),device:"desktop2".into(),account_tag:account_tag("two")};
         tag_legacy_history(&db,&c.account_tag).unwrap();
-        history(&db,&c,&k).unwrap();
+        history(&db,&c,&k,true).unwrap();
         assert_eq!(db.query_row("SELECT count(*) FROM sync_outbox",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    }
+    #[test]fn upgraded_pair_drains_large_union_without_gaps_or_duplicates(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT,primary_confirmed INTEGER);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
+        setup_db(&db).unwrap();
+        let k=Keys::derive("one",&"ab".repeat(32));
+        let c=Config{endpoint:"https://example.com".into(),room:k.room.clone(),device:"desktop1".into(),account_tag:account_tag("one")};
+        let base=1_800_000_000_000i64;
+        let timestamp=|n:i64|chrono::DateTime::from_timestamp_millis(base+n*60_000).unwrap().to_rfc3339();
+        // Local machine recorded every other minute; the phone has the other half.
+        for n in (0..1600).step_by(2){
+          db.execute("INSERT INTO samples(at,five_hour,weekly) VALUES(?1,25,15)",params![timestamp(n)]).unwrap();
+          db.execute("INSERT INTO sync_provenance(kind,rowid_value,room,imported) VALUES('sample',?1,?2,0)",params![db.last_insert_rowid(),c.account_tag]).unwrap();
+        }
+        db.execute("INSERT INTO samples(at,five_hour) VALUES(?1,88)",params![timestamp(-2)]).unwrap(); // unknown account
+        db.execute("INSERT INTO samples(at,five_hour) VALUES(?1,99)",params![timestamp(-1)]).unwrap();
+        db.execute("INSERT INTO sync_provenance(kind,rowid_value,room,imported) VALUES('sample',?1,?2,0)",params![db.last_insert_rowid(),account_tag("other")]).unwrap();
+        backfill_known_history(&db,&c,&k).unwrap();
+        assert_eq!(outbox_count(&db,&c).unwrap(),800);
+        backfill_known_history(&db,&c,&k).unwrap(); // migration is idempotent
+        assert_eq!(outbox_count(&db,&c).unwrap(),800);
+        let mut relay=Vec::<Value>::new();
+        let mut seen=std::collections::HashSet::new();
+        for n in (1..1600).step_by(2){
+          let row=sample_record(base+n*60_000,Some(26.),Some(16.),Some(base/1000+18000),Some(base/1000+604800),true,None);
+          let id=k.id(&identity(&row).unwrap());seen.insert(id.clone());
+          relay.push(json!({"seq":relay.len()+1,"id":id,"cipher":k.seal(&row).unwrap()}));
+        }
+        let mut downloaded=0;
+        let mut sent=0;
+        let mut pages=0;
+        // Simulate Worker transaction: insert accepted record IDs, return a
+        // 100-row sequence page, commit the cursor and outbox atomically.
+        loop{
+          let (after,out)=next_batch(&db,&c).unwrap();
+          assert!(out.len()<=100);
+          for record in &out{
+            if seen.insert(record["id"].as_str().unwrap().into()){
+              relay.push(json!({"seq":relay.len()+1,"id":record["id"],"cipher":record["cipher"]}));
+            }
+          }
+          let page=relay.iter().skip(after as usize).take(100).cloned().collect::<Vec<_>>();
+          let cursor=page.last().map(|r|r["seq"].as_i64().unwrap()).unwrap_or(after);
+          downloaded+=apply_records(&db,&c,&k,&page,cursor,&out).unwrap();
+          sent+=out.len();pages+=1;
+          if cursor==relay.len() as i64&&outbox_count(&db,&c).unwrap()==0{break}
+          assert!(pages<40);
+        }
+        assert_eq!((sent,downloaded,pages),(800,800,16));
+        assert_eq!(outbox_count(&db,&c).unwrap(),0);
+        assert_eq!(next_batch(&db,&c).unwrap().0,1600);
+        assert_eq!(apply_records(&db,&c,&k,&relay[..100],1600,&[]).unwrap(),0);
+        let mut q=db.prepare("SELECT at,five_hour,weekly FROM samples WHERE at>=?1 ORDER BY at").unwrap();
+        let points=q.query_map(params![timestamp(0)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,f64>(1)?,r.get::<_,f64>(2)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(points.len(),1600);
+        let confirmed=db.query_row("SELECT count(*) FROM samples WHERE primary_confirmed=1",[],|r|r.get::<_,i64>(0)).unwrap();
+        assert_eq!(confirmed,800);
+        for (n,(at,five,weekly)) in points.iter().enumerate(){
+          assert_eq!(ms(at),Some(base+n as i64*60_000));
+          assert_eq!((*five,*weekly),if n%2==0{(25.,15.)}else{(26.,16.)});
+        }
     }
     #[test]fn urls_reject_cleartext_or_credentials(){
         assert!(checked_url("http://example.com").is_err());assert!(checked_url("https://u:p@example.com/").is_err());assert!(checked_url("https://example.com?secret=x").is_err());

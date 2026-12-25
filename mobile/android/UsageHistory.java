@@ -17,7 +17,11 @@ final class UsageHistory {
     private static final String KEY_LOCAL_REVISION="usage_history_local_revision";
     static long localRevision(Context c){return prefs(c).getLong(KEY_LOCAL_REVISION,0);}
     private static void localChanged(Context c){prefs(c).edit().putLong(KEY_LOCAL_REVISION,localRevision(c)+1).apply();}
-    private static final long KEEP_MS=8L*24*60*60_000L;
+    private static long retentionMs(Context c){
+        // Same bound and default as the shared Rust Settings.
+        long days=Math.max(1L,Math.min(3650L,prefs(c).getInt("history_retention_days",8)));
+        return days*24*60*60_000L;
+    }
     private static final String RESET_API="https://codex-reset.com/api/timeline";
     private static final String KEY_GLOBAL_STATS="global_reset_stats_v1";
     private static final String KEY_GLOBAL_STATS_AT="global_reset_stats_at_v1";
@@ -28,10 +32,14 @@ final class UsageHistory {
         final boolean primaryConfirmed;
         final long primaryReset,weeklyReset;
         final int bankedCount;
+        final boolean syncOrigin;
 
         Sample(long at,double p,double w,boolean confirmed,long pr,long wr,int banked){
+            this(at,p,w,confirmed,pr,wr,banked,false);
+        }
+        Sample(long at,double p,double w,boolean confirmed,long pr,long wr,int banked,boolean remote){
             this.at=at;primaryUsed=p;weeklyUsed=w;primaryConfirmed=confirmed;
-            primaryReset=pr;weeklyReset=wr;bankedCount=banked;
+            primaryReset=pr;weeklyReset=wr;bankedCount=banked;syncOrigin=remote;
         }
     }
 
@@ -49,8 +57,12 @@ final class UsageHistory {
     static final class Event {
         final long at;
         final String type,label,source;
+        final boolean syncOrigin;
         Event(long at,String type,String label,String source){
-            this.at=at;this.type=type;this.label=label;this.source=source;
+            this(at,type,label,source,false);
+        }
+        Event(long at,String type,String label,String source,boolean remote){
+            this.at=at;this.type=type;this.label=label;this.source=source;syncOrigin=remote;
         }
     }
 
@@ -62,20 +74,22 @@ final class UsageHistory {
         Sample prev=samples.isEmpty()?null:samples.get(samples.size()-1);
 
         Sample cur=new Sample(now,
-                s.primaryActive?s.primaryUsed:0,
-                s.secondaryActive?s.secondaryUsed:0,
+                s.primaryActive?s.primaryUsed:Double.NaN,
+                s.secondaryActive?s.secondaryUsed:Double.NaN,
                 s.primaryConfirmed,
                 s.primaryResetMs,
                 s.secondaryResetMs,
                 s.resetAvailableCount);
 
-        if(prev!=null && now-prev.at<30_000L){
+        // Once paired, accepted records are immutable. Never replace an
+        // imported row (or a potentially already uploaded local row).
+        if(!DeviceSync.enabled(c)&&prev!=null&&!prev.syncOrigin&&now-prev.at<30_000L){
             samples.set(samples.size()-1,cur);
             prev=samples.size()>=2?samples.get(samples.size()-2):null;
         }else{
             samples.add(cur);
         }
-        pruneSamples(samples,now);
+        pruneSamples(c,samples,now);
         saveSamples(c,samples);
         localChanged(c);
 
@@ -90,7 +104,7 @@ final class UsageHistory {
             if(Math.abs(now-last.at)<120_000L && last.type.equals(type) && last.label.equals(label))return;
         }
         events.add(new Event(now,type,label,source==null?"":source));
-        long min=now-KEEP_MS;
+        long min=now-retentionMs(c);
         events.removeIf(e->e.at<min);
         saveEvents(c,events);
         localChanged(c);
@@ -193,12 +207,13 @@ final class UsageHistory {
                 if(o==null)continue;
                 out.add(new Sample(
                         o.optLong("at",0),
-                        o.optDouble("p",0),
-                        o.optDouble("w",0),
+                        o.optDouble("p",Double.NaN),
+                        o.optDouble("w",Double.NaN),
                         o.optBoolean("pc",false),
                         o.optLong("pr",0),
                         o.optLong("wr",0),
-                        o.optInt("b",0)));
+                        o.optInt("b",-1),
+                        o.optBoolean("sync_origin",false)));
             }
         }catch(Exception ignored){}
         out.sort(Comparator.comparingLong(s->s.at));
@@ -217,43 +232,66 @@ final class UsageHistory {
                         o.optLong("at",0),
                         o.optString("type","event"),
                         o.optString("label",""),
-                        o.optString("source","")));
+                        o.optString("source",""),
+                        o.optBoolean("sync_origin",false)));
             }
         }catch(Exception ignored){}
         out.sort(Comparator.comparingLong(e->e.at));
         return out;
     }
 
-    static synchronized void mergeSync(Context c,List<JSONObject> rows)throws Exception{
+    static synchronized int mergeSync(Context c,List<JSONObject> rows)throws Exception{
+        return mergeHistory(c,rows,true,0);
+    }
+    // Import previously retained local SQLite samples as local observations;
+    // only the current account's known time interval is eligible for upload.
+    static synchronized int mergeLocalSync(Context c,List<JSONObject> rows,long since)throws Exception{
+        return mergeHistory(c,rows,false,since);
+    }
+    private static int mergeHistory(Context c,List<JSONObject> rows,boolean remote,long since)throws Exception{
         List<Sample> samples=loadSamples(c); List<Event> events=loadEvents(c);
         java.util.Set<Long> sampleIds=new java.util.HashSet<>();
         for(Sample sample:samples)sampleIds.add(sample.at);
         java.util.Set<String> eventIds=new java.util.HashSet<>();
         for(Event event:events)eventIds.add(event.at+"\0"+event.type+"\0"+event.label+"\0"+event.source);
+        int added=0;
+        final long now=System.currentTimeMillis(),minimum=Math.max(since,now-retentionMs(c));
         for(JSONObject row:rows){
             long at=row.getLong("at");
-            if(at<System.currentTimeMillis()-KEEP_MS)continue;
+            if(at<minimum||at>now+300_000L)continue;
             if("sample".equals(row.getString("type"))){
-                if(sampleIds.add(at))samples.add(new Sample(at,row.optDouble("primaryUsed",0),row.optDouble("weeklyUsed",0),
-                    row.optBoolean("primaryConfirmed",false),row.optLong("primaryReset",0)*1000L,row.optLong("weeklyReset",0)*1000L,row.optInt("bankedCount",0)));
-            }else if("event".equals(row.getString("type"))){
+                if(sampleIds.add(at)){
+                    samples.add(new Sample(at,row.optDouble("primaryUsed",Double.NaN),row.optDouble("weeklyUsed",Double.NaN),
+                        row.optBoolean("primaryConfirmed",false),row.optLong("primaryReset",0)*1000L,row.optLong("weeklyReset",0)*1000L,row.optInt("bankedCount",-1),remote));
+                    added++;
+                }
+            }else if(remote&&"event".equals(row.getString("type"))){
                 String type=row.getString("eventType"),label=row.getString("label"),source=row.getString("source");
-                if(eventIds.add(at+"\0"+type+"\0"+label+"\0"+source))events.add(new Event(at,type,label,source));
+                if(eventIds.add(at+"\0"+type+"\0"+label+"\0"+source)){events.add(new Event(at,type,label,source,true));added++;}
             }
         }
+        if(added==0)return 0;
         samples.sort(Comparator.comparingLong(x->x.at));events.sort(Comparator.comparingLong(x->x.at));
-        pruneSamples(samples,System.currentTimeMillis());events.removeIf(e->e.at<System.currentTimeMillis()-KEEP_MS);
-        saveSamples(c,samples);saveEvents(c,events);
+        pruneSamples(c,samples,now);events.removeIf(e->e.at<now-retentionMs(c));
+        // Native history must be durable BEFORE the relay cursor advances.
+        // A crash between saving history and advancing the cursor replays
+        // immutable ids harmlessly instead of losing downloaded records.
+        SharedPreferences.Editor edit=prefs(c).edit()
+            .putString(KEY_SAMPLES,samplesJson(samples).toString())
+            .putString(KEY_EVENTS,eventsJson(events).toString());
+        if(!remote)edit.putLong(KEY_LOCAL_REVISION,localRevision(c)+1);
+        if(!edit.commit())throw new IllegalStateException("同步歷程儲存失敗");
+        return added;
     }
 
     private static void detectTransitions(Context c,Sample prev,Sample cur){
-        boolean bankedDown=cur.bankedCount<prev.bankedCount;
+        boolean bankedDown=prev.bankedCount>=0&&cur.bankedCount>=0&&cur.bankedCount<prev.bankedCount;
         boolean weeklyDropped=cur.weeklyUsed+2.0<prev.weeklyUsed;
         boolean primaryDropped=cur.primaryUsed+2.0<prev.primaryUsed;
         boolean weeklyResetShift=Math.abs(cur.weeklyReset-prev.weeklyReset)>60*60_000L &&
                 cur.weeklyReset>0 && prev.weeklyReset>0;
 
-        if(cur.bankedCount>prev.bankedCount){
+        if(prev.bankedCount>=0&&cur.bankedCount>prev.bankedCount){
             addEvent(c,"banked_grant",
                     "Banked Reset +"+(cur.bankedCount-prev.bankedCount),
                     "OpenAI account");
@@ -334,32 +372,35 @@ final class UsageHistory {
         }
     }
 
-    private static void pruneSamples(List<Sample> samples,long now){
-        long min=now-KEEP_MS;
+    private static void pruneSamples(Context c,List<Sample> samples,long now){
+        // Retention is time-based, not a fixed number of records: two
+        // devices may produce many more samples than one.
+        long min=now-retentionMs(c);
         samples.removeIf(s->s.at<min);
-        if(samples.size()>1600){
-            samples.subList(0,samples.size()-1600).clear();
-        }
     }
 
-    private static void saveSamples(Context c,List<Sample> samples){
+    private static JSONArray samplesJson(List<Sample> samples){
         JSONArray a=new JSONArray();
         for(Sample s:samples){
             try{
                 a.put(new JSONObject()
                         .put("at",s.at)
-                        .put("p",s.primaryUsed)
-                        .put("w",s.weeklyUsed)
+                        .put("p",Double.isFinite(s.primaryUsed)?s.primaryUsed:JSONObject.NULL)
+                        .put("w",Double.isFinite(s.weeklyUsed)?s.weeklyUsed:JSONObject.NULL)
                         .put("pc",s.primaryConfirmed)
                         .put("pr",s.primaryReset)
                         .put("wr",s.weeklyReset)
-                        .put("b",s.bankedCount));
+                        .put("b",s.bankedCount<0?JSONObject.NULL:s.bankedCount)
+                        .put("sync_origin",s.syncOrigin));
             }catch(Exception ignored){}
         }
-        prefs(c).edit().putString(KEY_SAMPLES,a.toString()).apply();
+        return a;
+    }
+    private static void saveSamples(Context c,List<Sample> samples){
+        prefs(c).edit().putString(KEY_SAMPLES,samplesJson(samples).toString()).apply();
     }
 
-    private static void saveEvents(Context c,List<Event> events){
+    private static JSONArray eventsJson(List<Event> events){
         JSONArray a=new JSONArray();
         for(Event e:events){
             try{
@@ -367,10 +408,14 @@ final class UsageHistory {
                         .put("at",e.at)
                         .put("type",e.type)
                         .put("label",e.label)
-                        .put("source",e.source));
+                        .put("source",e.source)
+                        .put("sync_origin",e.syncOrigin));
             }catch(Exception ignored){}
         }
-        prefs(c).edit().putString(KEY_EVENTS,a.toString()).apply();
+        return a;
+    }
+    private static void saveEvents(Context c,List<Event> events){
+        prefs(c).edit().putString(KEY_EVENTS,eventsJson(events).toString()).apply();
     }
 
     private static SharedPreferences prefs(Context c){
