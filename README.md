@@ -2,7 +2,7 @@
 
 <img src="docs/project-preview.webp" width="360" alt="Project preview" />
 
-Illustrative quota history and schedules from the actual v2.0.37 interface with synthetic data; no real account is connected.
+v2.0.37 實際介面中的額度歷程與排程範例，使用合成資料，未連接任何真實帳號。
 
 監看 ChatGPT Codex 剩餘額度與排程的 Android／Windows 應用程式，採用共用 Rust / Tauri 2 與 TypeScript 介面，資料存於本機 SQLite。
 
