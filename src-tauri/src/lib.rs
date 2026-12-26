@@ -789,10 +789,10 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
  if token().is_ok(){
   if let Ok(platform)=android_bridge::platform_status(){
    if let Ok(credits)=serde_json::from_value::<api::Credits>(platform["credits"].clone()){
-    let _=merge_credit_state(s,&credits);
+    let _=merge_credit_state(&s,&credits);
    }
    if let Ok(global)=serde_json::from_value::<api::Global>(platform["global"].clone()){
-    let _=merge_global_state(s,&global);
+    let _=merge_global_state(&s,&global);
    }
    if let Some(plan)=platform["sync_plan"].as_object(){
     let local_settings=s.settings.lock().unwrap().clone();

@@ -168,7 +168,6 @@ pub fn save_session(s:&Session)->Result<(),String>{
     crate::android_bridge::sync_auth(&serde_json::to_string(s).map_err(|e|e.to_string())?)?;
     Ok(())
 }
-#[cfg(not(target_os="android"))]
 pub fn local_account_id()->Result<String,String>{
  let stored=crate::credentials::load()?;
  let s:Session=serde_json::from_str(&stored).map_err(|_|"登入帳號無法確認")?;
