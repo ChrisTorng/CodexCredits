@@ -209,8 +209,11 @@ final class DeviceSync {
               .put("version",c.getPackageManager().getPackageInfo(c.getPackageName(),0).versionName).toString();
         }catch(Exception ignored){return "{}";}
     }
-    static boolean follower(Context c){return enabled(c)&&"desktop".equals(prefs(c).getString("leader_platform",""))
-        &&prefs(c).getString("error","").isEmpty()&&validLease(prefs(c));}
+    static boolean follower(Context c){
+        SharedPreferences p=prefs(c);
+        return ScheduleDelivery.liveFollower(enabled(c),p.getString("role","offline"),
+            p.getString("error","").isEmpty(),validLease(p));
+    }
     static boolean beforeBackground(Context c){
         if(!enabled(c))return true;
         // Do not spend a whole alarm-delivery wake draining history.

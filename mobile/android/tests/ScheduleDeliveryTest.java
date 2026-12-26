@@ -35,6 +35,21 @@ public final class ScheduleDeliveryTest {
         require(ScheduleDelivery.samplingInterval(true,true,10)==15,"desktop leader reduces mobile wakeups even when armed");
         require(ScheduleDelivery.samplingInterval(false,true,10)==2,"offline armed fallback");
         require(ScheduleDelivery.samplingInterval(false,false,30)==30,"normal configured sample");
-        System.out.println("26 scheduler delivery and delayed-confirmation checks passed");
+        require(ScheduleDelivery.liveFollower(true,"follower",true,true),"any healthy follower, including second phone");
+        require(!ScheduleDelivery.liveFollower(true,"leader",true,true),"local leader samples normally");
+        require(!ScheduleDelivery.liveFollower(true,"follower",true,false),"expired lease resumes local");
+        require(!ScheduleDelivery.liveFollower(true,"follower",false,true),"offline follower resumes local");
+        require(!ScheduleDelivery.liveFollower(false,"follower",true,true),"unpaired device runs locally");
+        require(ScheduleDelivery.planChanged("off","custom","next_slot","next_slot","[]","[]","{}","{}"),"remote enable must arm a local event");
+        require(ScheduleDelivery.planChanged("custom","off","next_slot","next_slot","[]","[]","{}","{}"),"remote disable must cancel local event");
+        require(ScheduleDelivery.planChanged("custom","custom","next_slot","next_slot","[6]","[7]","{}","{}"),"changed anchor must replan");
+        require(ScheduleDelivery.planChanged("custom","custom","next_slot","skip_today","[6]","[6]","{}","{}"),"changed missed-anchor policy must replan");
+        require(ScheduleDelivery.planChanged("custom","custom","next_slot","next_slot","[6]","[6]","{}","{today:7}"),"changed override must replan");
+        require(!ScheduleDelivery.planChanged("custom","custom","next_slot","next_slot","[6]","[6]","{}","{}"),"identical plan preserves local due event");
+        require(ScheduleDelivery.dueAfterPlanSync(true,1,1,a,a,a),"unchanged plan may use due backup wake");
+        require(!ScheduleDelivery.dueAfterPlanSync(true,1,2,a,a,a),"revised plan invalidates even same-time old alarm");
+        require(!ScheduleDelivery.dueAfterPlanSync(false,1,2,a,0,a),"disabled imported plan prevents old action");
+        require(!ScheduleDelivery.dueAfterPlanSync(true,1,1,a,a+h,a),"replaced due event rejected");
+        System.out.println("41 scheduler delivery, sync-plan and delayed-confirmation checks passed");
     }
 }

@@ -47,7 +47,7 @@ export function chartTooltipPosition(point:readonly number[],view:readonly numbe
 /** Reserve the beginning/end labels before placing optional intermediate tick labels. */
 export function quotaInteriorTicks(ticks:readonly number[],start:number,end:number,width:number,weekly:boolean):number[]{
  if(end<=start||width<160)return [];
- const leftEdge=72,rightEdge=width-72,minGap=weekly?42:38;
+ const edge=weekly?35:72,leftEdge=edge,rightEdge=width-edge,minGap=weekly?25:38;
  const kept:number[]=[];
  let lastX=-Infinity;
  for(const t of [...ticks].sort((a,b)=>a-b)){
@@ -109,7 +109,7 @@ export function quotaDeviation(used:number|null|undefined,checkedAt:string|null|
 export function deviationLabel(delta:number|null):string{
  if(delta===null)return "";
  const rounded=Math.round(Math.abs(delta)*10)/10;
- return rounded===0?"符合理想":`比理想${delta>0?"多":"少"} ${rounded.toFixed(1)} 百分點`;
+ return rounded===0?"理想 0pp":`理想 ${delta>0?"+":"−"}${rounded.toFixed(1)}pp`;
 }
 export type TimelineEvent={at:string;kind:string;detail:string};
 export type ResetMarker={at:number;label:string;kind:"used"|"possible"|"expiry"|"global"};
@@ -150,4 +150,19 @@ export function resetMarkers(events:readonly TimelineEvent[],credits:readonly Cr
  }
  for(const credit of activeCreditsByExpiry(credits,now))add(Date.parse(credit.expires_at),"券到期","expiry");
  return marks.sort((a,b)=>a.at-b.at);
+}
+
+
+/** A week is a seven-day interval; weekdays are more useful than dates here. */
+export function weekdayTick(at:number,edge=false):string{
+ const day=new Date(at);
+ const name="週"+"日一二三四五六"[day.getDay()];
+ return edge?name+"\n"+String(day.getHours()).padStart(2,"0")+":"+String(day.getMinutes()).padStart(2,"0"):name;
+}
+/** Show only the confirmed current 5h interval inside the weekly view.
+ * It occupies 5/168 of the week, so a full sawtooth overlay is unreadable. */
+export function currentFiveHourBand(reset:string|null|undefined,confirmed:boolean,start:number,end:number,now:number):[number,number]|null{
+ const until=Date.parse(reset??""),from=until-5*HOUR;
+ if(!confirmed||!Number.isFinite(until)||until<=now||from>now||until<start||from>end)return null;
+ return [Math.max(start,from),Math.min(end,until)];
 }

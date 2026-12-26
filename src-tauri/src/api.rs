@@ -100,7 +100,9 @@ impl Credits{
 pub struct Global {pub last_reset_at:Option<String>,pub age_days:Option<f64>,pub p24:Option<i64>,pub p48:Option<i64>,pub avg_days:Option<f64>,pub median_days:Option<f64>,pub median_estimate_at:Option<String>,
  #[serde(default)] pub forecast_checked_at:Option<String>,
  #[serde(default)] pub announced_deadline_at:Option<String>,
- #[serde(default)] pub announcement_post_at:Option<String>}
+ #[serde(default)] pub announcement_post_at:Option<String>,
+ #[serde(default)] pub timeline_checked_at:Option<String>,
+ #[serde(default)] pub verified_reset_times:Vec<String>}
 fn bucket(root:&Value,name:&str)->(Option<f64>,Option<String>){
  let b=&root[name];
  let pct=b["used_percent"].as_f64().filter(|n|n.is_finite()).map(|n|n.clamp(0.,100.));
@@ -241,6 +243,15 @@ fn apply_global_forecast(global:&mut Global,forecast:&Value,now_ms:i64){
 }
 impl Global{
  pub fn merge_forecast(&mut self,old:&Self){
+  // The full public calendar is independent of the local usage retention
+  // and can be absent in older peers. Only replace it with a newer timeline.
+  let before=old.timeline_checked_at.as_deref().map(stamp).unwrap_or(0);
+  let after=self.timeline_checked_at.as_deref().map(stamp).unwrap_or(0);
+  if self.verified_reset_times.is_empty()||before>after{
+   self.timeline_checked_at=old.timeline_checked_at.clone();
+   self.verified_reset_times=old.verified_reset_times.clone();
+  }
+
   let before=old.forecast_checked_at.as_deref().map(stamp).unwrap_or(0);
   let after=self.forecast_checked_at.as_deref().map(stamp).unwrap_or(0);
   if before>after{
@@ -288,7 +299,10 @@ pub async fn global_reset()->Result<(Global,Vec<i64>),String>{
  let avg=if gaps.is_empty(){None}else{Some(gaps.iter().sum::<f64>()/gaps.len() as f64)};
  let median=if gaps.is_empty(){None}else{
   let n=gaps.len();Some(if n%2!=0{gaps[n/2]}else{(gaps[n/2-1]+gaps[n/2])/2.})};
- let mut global=Global{last_reset_at:last,avg_days:avg,median_days:median,..Default::default()};
+ let mut global=Global{last_reset_at:last,avg_days:avg,median_days:median,
+  timeline_checked_at:timeline["updated_at"].as_str().filter(|t|stamp(t)>0&&stamp(t)<=chrono::Utc::now().timestamp_millis()+60_000).map(str::to_owned),
+  verified_reset_times:verified_resets.iter().filter_map(|t|chrono::DateTime::from_timestamp(*t,0)).map(|d|d.to_rfc3339()).collect(),
+  ..Default::default()};
  if let Ok(response)=client.get("https://codex-reset.com/api/forecast").timeout(std::time::Duration::from_secs(8)).header("User-Agent","CodexCredits/0.2").send().await{
   if response.status().is_success(){
    if let Ok(forecast)=response.json::<Value>().await{apply_global_forecast(&mut global,&forecast,chrono::Utc::now().timestamp_millis());}
@@ -327,6 +341,18 @@ pub async fn ntfy_send(topic:&str,title:&str,message:&str)->Result<(),String>{
   apply_global_forecast(&mut g,&data,stamp("2026-12-27T00:00:00Z"));assert!(g.announced_deadline_at.is_none());
   data["reset_outlook"]["display_signal"]["reset_type"]=serde_json::json!("banked");
   apply_global_forecast(&mut g,&data,now);assert!(g.announced_deadline_at.is_none());
+ }
+ #[test]fn global_calendar_survives_legacy_peer_and_rejects_older_timeline(){
+  let old=Global{timeline_checked_at:Some("2026-12-26T07:00:00Z".into()),
+   verified_reset_times:vec!["2026-10-01T10:00:00Z".into(),"2026-12-25T22:49:12Z".into()],..Default::default()};
+  let mut legacy=Global::default();
+  legacy.merge_forecast(&old);assert_eq!(legacy.verified_reset_times,old.verified_reset_times);
+  let mut stale=Global{timeline_checked_at:Some("2026-12-25T07:00:00Z".into()),
+   verified_reset_times:vec!["2026-10-01T10:00:00Z".into()],..Default::default()};
+  stale.merge_forecast(&old);assert_eq!(stale.verified_reset_times,old.verified_reset_times);
+  let mut newer=Global{timeline_checked_at:Some("2026-12-26T08:00:00Z".into()),
+   verified_reset_times:vec!["2026-12-25T22:49:12Z".into()],..Default::default()};
+  newer.merge_forecast(&old);assert_eq!(newer.verified_reset_times.len(),1);
  }
  #[test]fn stale_credit_list_never_resurrects_consumed_id(){
   let at=1800000000000;

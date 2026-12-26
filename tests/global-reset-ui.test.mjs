@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {globalResetSummary} from "../src/global-reset-ui.ts";
+import {globalResetSummary,calendarResets,calendarMonth} from "../src/global-reset-ui.ts";
 const last="2026-10-28T06:35:00Z";
 test("only observed last reset, elapsed days and historical median are shown",()=>{
  const now=Date.parse("2026-11-04T14:30:00Z");
@@ -21,4 +21,18 @@ test("only a still-pending dated announcement appears, not a historic estimate",
  assert.match(globalResetSummary(g,now),/公告最遲/);
  assert.doesNotMatch(globalResetSummary(g,Date.parse("2026-12-27T00:00:00Z")),/公告最遲/);
  assert.doesNotMatch(globalResetSummary({...g,last_reset_at:"2026-12-26T04:00:00Z"},now),/公告最遲/);
+});
+
+test("calendar uses full verified public history, not local retention or unannounced future estimates",()=>{
+ const now=new Date(2026,11,26,12).getTime();
+ const past=new Date(2026,9,3,11).toISOString(),recent=new Date(2026,11,25,10).toISOString();
+ const future=new Date(2026,11,27,8).toISOString();
+ const g={last_reset_at:recent,avg_days:3,median_days:2,verified_reset_times:[past,recent,recent,"invalid",future],
+  announcement_post_at:new Date(2026,11,25,12).toISOString(),announced_deadline_at:future};
+ assert.deepEqual(calendarResets(g,now).map(r=>r.kind),["observed","observed","announced"]);
+ const oct=calendarMonth(2026,9,g,now);
+ assert.equal(oct.days[2].resets.length,1);
+ assert.equal(calendarMonth(2026,11,g,now).days[26].resets[0].kind,"announced");
+ assert.equal(calendarResets({...g,announcement_post_at:null,verified_reset_times:[past,recent]},now).length,2);
+ assert.equal(calendarResets({...g,verified_reset_times:[past,recent]},Date.parse(future)).filter(x=>x.kind==="announced").length,0);
 });

@@ -49,11 +49,12 @@ final class UsageHistory {
         final double ageDays,avgDays,medianDays;
         final int p24,p48;
         final long medianEstimateAt;
-        final String forecastCheckedAt,announcedDeadlineAt,announcementPostAt;
-        GlobalResetStats(long last,double age,double avg,double median,int p24,int p48,long estimate,String checked,String deadline,String post){
+        final String forecastCheckedAt,announcedDeadlineAt,announcementPostAt,timelineCheckedAt;
+        final JSONArray verifiedResetTimes;
+        GlobalResetStats(long last,double age,double avg,double median,int p24,int p48,long estimate,String checked,String deadline,String post,String timelineChecked,JSONArray resetTimes){
             this.lastResetAt=last;this.ageDays=age;this.avgDays=avg;this.medianDays=median;
             this.p24=p24;this.p48=p48;this.medianEstimateAt=estimate;
-            this.forecastCheckedAt=checked;this.announcedDeadlineAt=deadline;this.announcementPostAt=post;
+            this.forecastCheckedAt=checked;this.announcedDeadlineAt=deadline;this.announcementPostAt=post;this.timelineCheckedAt=timelineChecked;this.verifiedResetTimes=resetTimes;
         }
     }
 
@@ -130,7 +131,8 @@ final class UsageHistory {
             .put("age_days",JSONObject.NULL).put("avg_days",g.avgDays)
             .put("median_days",g.medianDays).put("p24",JSONObject.NULL).put("p48",JSONObject.NULL)
             .put("median_estimate_at",JSONObject.NULL)
-            .put("forecast_checked_at",g.forecastCheckedAt).put("announced_deadline_at",g.announcedDeadlineAt).put("announcement_post_at",g.announcementPostAt);
+            .put("forecast_checked_at",g.forecastCheckedAt).put("announced_deadline_at",g.announcedDeadlineAt).put("announcement_post_at",g.announcementPostAt)
+            .put("timeline_checked_at",g.timelineCheckedAt).put("verified_reset_times",g.verifiedResetTimes);
     }
     static void applyPortableGlobal(Context c,JSONObject remote)throws Exception{
         if(remote==null)return;
@@ -142,6 +144,7 @@ final class UsageHistory {
             .put("avg",remote.optDouble("avg_days",0)).put("median",remote.optDouble("median_days",0))
             .put("p24",-1).put("p48",-1).put("estimate",0);
         mergeForecast(value,remote,current,at);
+        mergeTimeline(value,remote,current);
         prefs(c).edit().putString(KEY_GLOBAL_STATS,value.toString()).apply();
         publicResetEvent(c,at);
     }
@@ -158,7 +161,7 @@ final class UsageHistory {
                     o.optDouble("median",0),
                     o.optInt("p24",-1),
                     o.optInt("p48",-1),
-                    o.optLong("estimate",0),o.optString("forecast_checked_at",""),o.optString("announced_deadline_at",""),o.optString("announcement_post_at",""));
+                    o.optLong("estimate",0),o.optString("forecast_checked_at",""),o.optString("announced_deadline_at",""),o.optString("announcement_post_at",""),o.optString("timeline_checked_at",""),o.optJSONArray("verified_reset_times"));
         }catch(Exception e){
             return null;
         }
@@ -175,6 +178,17 @@ final class UsageHistory {
         }
         if(CreditSyncState.stamp(post)<=last){deadline="";post="";}
         value.put("forecast_checked_at",checked).put("announced_deadline_at",deadline).put("announcement_post_at",post);
+    }
+
+    private static void mergeTimeline(JSONObject value,JSONObject remote,GlobalResetStats current)throws Exception{
+        JSONArray times=remote.optJSONArray("verified_reset_times");
+        String checked=remote.optString("timeline_checked_at","");
+        if(current!=null&&(times==null||times.length()==0||CreditSyncState.stamp(current.timelineCheckedAt)>CreditSyncState.stamp(checked))){
+            times=current.verifiedResetTimes;checked=current.timelineCheckedAt;
+        }
+        // Old peers need not know about this calendar, and cannot erase it.
+        if(times!=null)value.put("verified_reset_times",times);
+        value.put("timeline_checked_at",checked);
     }
 
     private static JSONObject globalForecast(JSONObject forecast,long last,long now)throws Exception{
@@ -262,7 +276,12 @@ final class UsageHistory {
                     .put("estimate",0);
             JSONObject forecast=new JSONObject();
             try{forecast=globalForecast(new JSONObject(cli.getPublicJson(FORECAST_API,"CodexCredits/2.0.40")),lastReset, System.currentTimeMillis());}catch(Exception ignored){}
-            mergeForecast(out, forecast, loadGlobalResetStats(c),lastReset);
+            GlobalResetStats prior=loadGlobalResetStats(c);
+            mergeForecast(out, forecast, prior,lastReset);
+            JSONArray times=new JSONArray();
+            for(long at:resets)times.put(Instant.ofEpochMilli(at).toString());
+            JSONObject calendar=new JSONObject().put("timeline_checked_at",timeline.optString("updated_at","")).put("verified_reset_times",times);
+            mergeTimeline(out,calendar,prior);
             prefs(c).edit()
                     .putString(KEY_GLOBAL_STATS,out.toString())
                     .putLong(KEY_GLOBAL_STATS_AT,now)

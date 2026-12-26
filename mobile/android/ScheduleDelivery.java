@@ -43,6 +43,20 @@ final class ScheduleDelivery {
         return -1;
     }
 
+    // A valid follower lease can belong to another phone or a desktop.
+    // Relay failures or expiry must restore local scheduling.
+    static boolean liveFollower(boolean paired,String role,boolean healthy,boolean validLease){
+        return paired&&"follower".equals(role)&&healthy&&validLease;
+    }
+    static boolean planChanged(String oldMode,String newMode,String oldPolicy,String newPolicy,
+                               String oldWeekly,String newWeekly,String oldOverrides,String newOverrides){
+        return !oldMode.equals(newMode)||!oldPolicy.equals(newPolicy)||
+            !oldWeekly.equals(newWeekly)||!oldOverrides.equals(newOverrides);
+    }
+    static boolean dueAfterPlanSync(boolean enabled,long beforeRevision,long afterRevision,
+                                    long expected,long current,long now){
+        return enabled&&beforeRevision==afterRevision&&isDue(expected,current,now);
+    }
     // Sync is advisory. A live desktop receives one opportunity to execute the
     // same scheduled event; a fallback wake is never postponed a second time.
     static boolean desktopGrace(boolean paired,boolean desktopLive,long event,long deferredEvent){

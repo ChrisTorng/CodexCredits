@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,chartTooltipPosition,quotaInteriorTicks,bankedCountdown,bankedWarningStage,bankedResetEligibility,bankedQuotaLabel,timelineTicks,historyFallbackTicks,DAY,HOUR,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents} from "../src/credit-ui.ts";
+import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,chartTooltipPosition,quotaInteriorTicks,bankedCountdown,bankedWarningStage,bankedResetEligibility,bankedQuotaLabel,timelineTicks,historyFallbackTicks,DAY,HOUR,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents,weekdayTick,currentFiveHourBand} from "../src/credit-ui.ts";
 const now=Date.parse("2026-10-30T12:00:00Z"),future=(ms)=>new Date(now+ms).toISOString();
 test("nearest unexpired credit uses expiry, not API array order",()=>{
  assert.equal(nearestCredit([{id:"late",expires_at:future(12*DAY)},{id:"old",expires_at:future(-DAY)},{id:"soon",expires_at:future(2*DAY)}],now)?.id,"soon");
@@ -71,8 +71,8 @@ test("weekly budget grid counts estimated full windows from zero; deviation comp
  assert.equal(quotaDeviation(80,future(0),end,5*HOUR,true),-30);
  assert.equal(quotaDeviation(30,future(0),end,5*HOUR,false),null);
  assert.equal(quotaDeviation(20,future(-4*HOUR),end,5*HOUR,true),null);
- assert.equal(deviationLabel(20),"比理想多 20.0 百分點");
- assert.equal(deviationLabel(-30),"比理想少 30.0 百分點");
+ assert.equal(deviationLabel(20),"理想 +20.0pp");
+ assert.equal(deviationLabel(-30),"理想 −30.0pp");
 });
 test("reset markers are consumption/expiration/history facts, not armed/reminder placeholders",()=>{
  const event=(diff,kind,detail)=>({at:future(diff),kind,detail});
@@ -98,4 +98,14 @@ test("canonical bank use markers supersede nearby detailed legacy messages, not 
  const detail={at:new Date(at+1000).toISOString(),kind:"banked_reset",detail:"Banked Reset 已使用 · 重置 2 個視窗"};
  const marks=resetMarkers([canonical(at),detail,canonical(at+60000)],[],null,now-2*HOUR,now,now);
  assert.deepEqual(marks.filter(m=>m.kind==="used").map(m=>m.at),[at,at+60000]);
+});
+
+test("weekday labels and current confirmed 5h band rather than compressed repeated traces",()=>{
+ const start=new Date(2026,11,26,13,30).getTime(),end=start+7*DAY,now=start+HOUR;
+ assert.equal(weekdayTick(start),"週六");
+ assert.equal(weekdayTick(start,true),"週六\n13:30");
+ const reset=new Date(start+5*HOUR).toISOString();
+ assert.deepEqual(currentFiveHourBand(reset,true,start,end,now),[start,start+5*HOUR]);
+ assert.equal(currentFiveHourBand(reset,false,start,end,now),null);
+ assert.equal(currentFiveHourBand(reset,true,start,end,start+6*HOUR),null);
 });

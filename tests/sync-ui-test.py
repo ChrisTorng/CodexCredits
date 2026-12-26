@@ -35,7 +35,7 @@ MOCK = r"""
  window.mockQuotaFail=false;
  window.mockGlobalFixture=()=>{
   snapshot.global={last_reset_at:iso(now-3600000),avg_days:3,median_days:2,
-   announcement_post_at:iso(now-3500000),announced_deadline_at:iso(now+1800000),forecast_checked_at:iso(now)};
+   announcement_post_at:iso(now-3500000),announced_deadline_at:iso(now+1800000),forecast_checked_at:iso(now),verified_reset_times:[iso(now-45*86400000),iso(now-3600000)]};
  };
  window.mockSlowRefresh=false;
 
@@ -190,7 +190,19 @@ try:
             expect(page.locator("#top-refresh")).to_have_count(0)
             expect(page.locator("#check")).to_have_text("更新狀態")
             expect(page.locator("#global-reset-source")).to_contain_text("公告最遲")
-            assert page.locator("#weekly-chart").evaluate("e=>e.clientHeight") > page.locator("#primary-chart").evaluate("e=>e.clientHeight") + 40
+            assert page.locator("#weekly-chart").evaluate("e=>e.clientHeight") > page.locator("#primary-chart").evaluate("e=>e.clientHeight") + 110
+            assert page.locator(".weekly-quota").evaluate("e=>e.clientHeight") > page.locator(".quota").first.evaluate("e=>e.clientHeight") + 80
+            assert page.locator(".weekly-quota .card-title").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+            assert page.locator(".weekly-quota .card-title>strong").evaluate("e=>e.getBoundingClientRect().height<25")
+            expect(page.locator("#calendar-grid .announced-reset")).to_have_count(1)
+            expect(page.locator("#calendar-grid .observed-reset")).to_have_count(1)
+            page.locator("#calendar-grid .announced-reset").click()
+            expect(page.locator("#calendar-detail")).to_contain_text("公告最遲")
+            page.locator("#calendar-prev").click()
+            expect(page.locator("#calendar-grid .observed-reset")).to_have_count(1)
+            page.locator("#calendar-next").click()
+            expect(page.locator("#calendar-grid .announced-reset")).to_have_count(1)
+            page.locator("#check").scroll_into_view_if_needed()
             page.evaluate("mockSlowRefresh=true")
             before=page.evaluate("mockCalls.length")
             page.locator("#check").click()

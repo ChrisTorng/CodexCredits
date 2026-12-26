@@ -90,6 +90,7 @@ final class Scheduler {
     private static final String KEY_AUTO_RETRY_AT="auto_retry_at_ms";
     // Persist the recovery alarm across process death, reboots and quota refreshes.
     private static final String KEY_MISSED_POLICY="missed_anchor_policy";
+    private static final String KEY_SYNC_PLAN_REVISION="sync_plan_revision_v1";
     private static final String KEY_RECOVERY_AT="missed_anchor_recovery_at_ms";
     private static final String KEY_RECOVERY_ANCHOR="missed_anchor_recovery_anchor_ms";
     private static final String KEY_RECOVERY_COUNT="missed_anchor_recovery_count";
@@ -582,7 +583,13 @@ final class Scheduler {
             // is alive, give it one brief head start, then read official usage.
             // Cloudflare failure never blocks a locally eligible scheduled action.
             if(DeviceSync.enabled(c)){
+                long oldPlan=prefs(c).getLong(KEY_SYNC_PLAN_REVISION,0);
                 boolean lead=DeviceSync.beforeBackground(c);
+                // A newly imported plan already owns a freshly recomputed
+                // AlarmManager event. Never execute or defer the old event.
+                if(!ScheduleDelivery.dueAfterPlanSync(enabled(c),oldPlan,
+                        prefs(c).getLong(KEY_SYNC_PLAN_REVISION,0),expectedWhen,next(c),
+                        System.currentTimeMillis()))return;
                 long grace=prefs(c).getLong("sync_grace_alarm",0);
                 if(ScheduleDelivery.desktopGrace(true,!lead,expectedWhen,grace)){
                     long retry=System.currentTimeMillis()+90_000L;
@@ -1756,6 +1763,7 @@ final class Scheduler {
         JSONObject u=shared.optJSONObject("usage"),credits=shared.optJSONObject("credits");
         JSONObject state=shared.optJSONObject("scheduler");
         SharedPreferences p=prefs(c);SharedPreferences.Editor ed=p.edit();
+        boolean planChanged=false;
         if(u!=null&&isoMs(u,"checked_at")>=p.getLong(KEY_LAST_CHECK,0)){
             ed.putString(KEY_PLAN,u.optString("plan","")).putBoolean(KEY_ALLOWED,u.optBoolean("allowed",false))
                 .putBoolean(KEY_LIMIT_REACHED,u.optBoolean("limit_reached",false))
@@ -1773,15 +1781,24 @@ final class Scheduler {
             if(plan!=null){
                 String m=plan.getString("mode");
                 if(!"off".equals(m)&&!"auto".equals(m)&&!"custom".equals(m))throw new IllegalArgumentException("invalid sync mode");
-                ed.putString(KEY_MODE,"auto".equals(m)?MODE_AUTO:m);
-                ed.putString(KEY_MISSED_POLICY,plan.optString("missed_anchor_policy",POLICY_NEXT_SLOT));
-                ed.putString(ScheduleConfig.KEY_WEEKLY,LegacyBridge.convertRules(plan.getJSONArray("rules")).toString());
+                String newMode="auto".equals(m)?MODE_AUTO:m;
+                String newPolicy=plan.optString("missed_anchor_policy",POLICY_NEXT_SLOT);
+                String newWeekly=LegacyBridge.convertRules(plan.getJSONArray("rules")).toString();
+                ed.putString(KEY_MODE,newMode).remove("scheduler_enabled");
+                ed.putString(KEY_MISSED_POLICY,newPolicy);
+                ed.putString(ScheduleConfig.KEY_WEEKLY,newWeekly);
                 JSONObject overrides=plan.getJSONObject("overrides"), converted=new JSONObject();
                 for(java.util.Iterator<String> it=overrides.keys();it.hasNext();){String d=it.next();JSONObject o=overrides.getJSONObject(d);
                     converted.put(d,new JSONObject().put("enabled",o.optBoolean("enabled"))
                         .put("rules",LegacyBridge.convertRules(o.getJSONArray("rules")))
                         .put("resumeAutoCount",o.opt("resume_auto_count")));}
-                ed.putString(ScheduleConfig.KEY_DAY_OVERRIDES,converted.toString());
+                String newOverrides=converted.toString();
+                ed.putString(ScheduleConfig.KEY_DAY_OVERRIDES,newOverrides);
+                planChanged=ScheduleDelivery.planChanged(mode(c),newMode,missedPolicy(c),newPolicy,
+                    p.getString(ScheduleConfig.KEY_WEEKLY,"[]"),newWeekly,
+                    p.getString(ScheduleConfig.KEY_DAY_OVERRIDES,"{}"),newOverrides);
+                if(planChanged)ed.putLong(KEY_SYNC_PLAN_REVISION,p.getLong(KEY_SYNC_PLAN_REVISION,0)+1)
+                    .remove("sync_grace_alarm");
             }
             ed.putInt(KEY_CHAIN_REMAINING,Math.max(0,state.optInt("chain_count",0)))
                 .putLong(KEY_CHAIN_RESET,millis(state,"chain_reset")).putLong(KEY_CHAIN_RETRY_AT,millis(state,"chain_retry_at"))
@@ -1827,6 +1844,11 @@ final class Scheduler {
             }
         }
         if(!ed.commit())throw new IllegalStateException("同步快照儲存失敗");
+        // The native scheduler does not use the WebView's Rust replan().
+        // Recompute the alarm from the newly saved plan and its imported
+        // runtime state, but do not clear chain/pending or make a quota POST.
+        // Unchanged plans must keep an already due backup/grace wake intact.
+        if(planChanged)reschedule(c);
     }
 
     static void scheduleQuotaSampling(Context c){

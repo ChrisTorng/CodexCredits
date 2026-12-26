@@ -234,5 +234,32 @@ button.primary{color:#fff;background:var(--blue);border-color:var(--blue)}
 #open-global-reset-source{color:var(--sub);font-size:11px;min-height:0;padding:0;border:0;background:none;text-decoration:underline;border-radius:0}
 
 /* Extra plot space for the weekly 15.6% guide lines. */
-.weekly-quota{height:194px;min-height:194px}
-#weekly-chart{height:142px}
+.weekly-quota{height:clamp(230px,36dvh,270px);min-height:230px;display:flex;flex-direction:column}
+#weekly-chart{flex:1;min-height:0;height:auto}
+.weekly-quota .chart-readout{flex:0 0 15px}
+.quota .card-title{flex:0 0 25px;gap:3px;white-space:nowrap}
+.quota .card-title>strong{white-space:nowrap;flex-shrink:0}
+.weekly-grid-note{white-space:nowrap}
+.quota-values{gap:4px;flex-shrink:0;white-space:nowrap}
+.quota-deviation{font-size:10px}
+.banked-empty{min-height:0;padding:2px 8px}
+.banked-empty .card-title{min-height:28px}
+#reset-expiry[hidden]{display:none}
+.calendar-toolbar{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:6px 0 2px}
+.calendar-toolbar button{min-height:30px;padding:2px 14px;font-size:19px}
+.calendar-toolbar strong{font-size:13px}
+.calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;text-align:center;align-items:center}
+.calendar-weekday{font-size:11px;color:var(--sub);padding:2px}
+.calendar-day{position:relative;min-height:29px;display:flex;align-items:center;justify-content:center;border-radius:6px;font-size:12px;padding:2px;border:1px solid transparent;background:none;color:var(--text)}
+button.calendar-day{min-height:29px;cursor:pointer}
+.calendar-today{border-color:var(--muted)}
+.observed-reset{background:#9c77c933;color:var(--text);border-color:#9c77c9}
+.announced-reset{border:1.5px dashed #8068ce}
+.calendar-selected{outline:2px solid var(--blue);outline-offset:1px}
+.calendar-detail,.calendar-key{font-size:11px;color:var(--sub);line-height:1.4;padding-top:4px}
+.calendar-key{display:flex;gap:12px}
+.observed-key{color:#9c77c9}.announced-key{color:#8068ce}
+@media(max-width:360px){.quota-values{gap:3px}.quota-deviation,.weekly-grid-note{font-size:9px}}
+
+
+.observed-reset::after{content:"";position:absolute;width:5px;height:5px;border-radius:50%;background:#9c77c9;right:4px;bottom:4px}
