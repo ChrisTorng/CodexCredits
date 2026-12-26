@@ -110,6 +110,37 @@ final class UsageHistory {
         localChanged(c);
     }
 
+    private static synchronized void publicResetEvent(Context c,long at){
+        if(at<=0||at>System.currentTimeMillis()||at<System.currentTimeMillis()-retentionMs(c))return;
+        final String label="Global Reset（公開紀錄時間 · codex-reset.com）";
+        List<Event> events=loadEvents(c);
+        for(Event e:events)if(e.at==at&&"global_reset".equals(e.type)&&label.equals(e.label))return;
+        events.add(new Event(at,"global_reset",label,"codex-reset.com"));
+        events.sort(Comparator.comparingLong(e->e.at));
+        events.removeIf(e->e.at<System.currentTimeMillis()-retentionMs(c));
+        saveEvents(c,events);localChanged(c);
+    }
+    static Object portableGlobal(Context c)throws Exception{
+        GlobalResetStats g=loadGlobalResetStats(c);
+        if(g==null||g.lastResetAt<=0)return JSONObject.NULL;
+        return new JSONObject().put("last_reset_at",Instant.ofEpochMilli(g.lastResetAt).toString())
+            .put("age_days",JSONObject.NULL).put("avg_days",g.avgDays)
+            .put("median_days",g.medianDays).put("p24",JSONObject.NULL).put("p48",JSONObject.NULL)
+            .put("median_estimate_at",JSONObject.NULL);
+    }
+    static void applyPortableGlobal(Context c,JSONObject remote)throws Exception{
+        if(remote==null)return;
+        long at=CreditSyncState.stamp(remote.optString("last_reset_at",""));
+        GlobalResetStats current=loadGlobalResetStats(c);
+        if(at<=0||at>System.currentTimeMillis()||(current!=null&&current.lastResetAt>at))return;
+        JSONObject value=new JSONObject().put("last",at)
+            .put("age",(System.currentTimeMillis()-at)/86400_000d)
+            .put("avg",remote.optDouble("avg_days",0)).put("median",remote.optDouble("median_days",0))
+            .put("p24",-1).put("p48",-1).put("estimate",0);
+        prefs(c).edit().putString(KEY_GLOBAL_STATS,value.toString()).apply();
+        publicResetEvent(c,at);
+    }
+
     static GlobalResetStats loadGlobalResetStats(Context c){
         try{
             String raw=prefs(c).getString(KEY_GLOBAL_STATS,"");
@@ -161,6 +192,7 @@ final class UsageHistory {
             resets.removeIf(t->t>now);
             if(resets.isEmpty())return;
             lastReset=resets.get(resets.size()-1);
+            for(long at:resets)publicResetEvent(c,at);
             double age=(now-lastReset)/(24d*60*60_000d);
 
             List<Double> gaps=new ArrayList<>();
@@ -267,6 +299,7 @@ final class UsageHistory {
                 }
             }else if(remote&&"event".equals(row.getString("type"))){
                 String type=row.getString("eventType"),label=row.getString("label"),source=row.getString("source");
+                if(CreditSyncState.RECORD.equals(type))continue;
                 if(eventIds.add(at+"\0"+type+"\0"+label+"\0"+source)){events.add(new Event(at,type,label,source,true));added++;}
             }
         }
@@ -311,7 +344,7 @@ final class UsageHistory {
         if(weeklyDropped && !naturalWeekly){
             Event confirmed=findRecentPublicGlobalReset(c,cur.at);
             if(confirmed!=null){
-                addEvent(c,"global_reset",confirmed.label,"codex-reset.com");
+                publicResetEvent(c,confirmed.at);
             }else{
                 addEvent(c,"unexpected_reset",
                         "疑似外部／未確認 Reset（週用量不預期下降）",

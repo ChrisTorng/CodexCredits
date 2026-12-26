@@ -11,5 +11,5 @@ export function globalResetSummary(global:GlobalResetSummary|null,now=Date.now()
  const age=(now-last)/86400000;
  const stats=global.median_days!=null&&Number.isFinite(global.median_days)?
   "\n近期間隔中位數 "+global.median_days.toFixed(1)+" 天":"";
- return "上次 "+compactLocalDateTime(global.last_reset_at)+" · 已 "+age.toFixed(1)+" 天"+stats;
+ return "上次 "+compactLocalDateTime(global.last_reset_at)+" · 已 "+age.toFixed(1)+" 天"+(stats||"\n")+" · 來源 codex-reset.com";
 }

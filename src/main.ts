@@ -12,7 +12,7 @@ echarts.use([LineChart,GridComponent,TooltipComponent,LegendComponent,TitleCompo
 import {actualFiveHourWindows,observedQuotaWindows,eventConfirmedFiveHourWindows,historyScheduleGuides,interruptAtNextReset,idealSegment,idealQuotaSegment,windowBoundaries,readableBoundaries,clockLabel,FIVE_HOUR_MS,historyObservationLines} from "./chart-windows";
 import {buildHistoryFeed} from "./history-feed";
 import {globalResetSummary} from "./global-reset-ui";
-import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,bankedCountdown,bankedResetEligibility,bankedQuotaLabel,quotaInteriorTicks,timelineTicks,historyFallbackTicks} from "./credit-ui";
+import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,bankedCountdown,bankedResetEligibility,bankedQuotaLabel,quotaInteriorTicks,timelineTicks,historyFallbackTicks,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents} from "./credit-ui";
 import "./style.css";
 
 type Mode="off"|"auto"|"custom";
@@ -22,7 +22,7 @@ type Override={enabled:boolean;rules:Rule[];resume_auto_count?:number|null};
 type Settings={mode:Mode;missed_anchor_policy:MissedPolicy;sampling_minutes:number;retention_days:number;rules:Rule[];overrides:Record<string,Override>;ntfy_topic:string;theme:string;native_notify_enabled:boolean};
 type Usage={five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null;primary_confirmed:boolean;plan:string;allowed:boolean;limit_reached:boolean;checked_at:string};
 type Credit={id:string;title:string;description:string;expires_at:string};
-type Snapshot={settings:Settings;usage:Usage|null;credits:{count:number;available:Credit[]}|null;global:{last_reset_at:string|null;age_days:number|null;p24:number|null;p48:number|null;avg_days:number|null;median_days:number|null;median_estimate_at:string|null}|null;armed:boolean;ntfy_status:string;next:{at:number;kind:string;reason:string;auto_count:number}|null;projected_busy_until?:number|null;error:string|null;signed_in:boolean;refresh_in_progress?:boolean};
+type Snapshot={settings:Settings;usage:Usage|null;credits:{count:number;available:Credit[];checked_at?:string|null}|null;global:{last_reset_at:string|null;age_days:number|null;p24:number|null;p48:number|null;avg_days:number|null;median_days:number|null;median_estimate_at:string|null}|null;armed:boolean;ntfy_status:string;next:{at:number;kind:string;reason:string;auto_count:number}|null;projected_busy_until?:number|null;error:string|null;signed_in:boolean;refresh_in_progress?:boolean};
 type SyncStatus={enabled:boolean;endpoint:string|null;paired:boolean;role:"leader"|"follower"|"offline"|"disabled";leader:"desktop"|"android"|null;updated_at:number|null;error:string|null;version:string;leader_expires_at?:number|null;uploaded?:number;downloaded?:number;backlog?:number;has_more?:boolean;history_complete?:boolean};
 type Sample={at:string;five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null;primary_confirmed?:boolean|null};
 type Event={at:string;kind:string;detail:string};
@@ -30,19 +30,19 @@ const $=(id:string)=>document.getElementById(id)!;
 const app=$("app");
 const appIcon=new URL("../src-tauri/icons/brand.svg",import.meta.url).href;
 app.innerHTML=[
-`<header class="app-header"><img class="brand-icon" src="${appIcon}" alt=""><h1>Codex Credits</h1><button class="refresh-icon" id="top-refresh" title="更新狀態" aria-label="更新狀態">↻</button></header>`,
+`<header class="app-header"><img class="brand-icon" src="${appIcon}" alt=""><h1>Codex Credits</h1></header>`,
 '<nav class="tabs" aria-label="功能選單"><button class="tab narrow-tab active" data-tab="status">● 狀態</button><button class="tab narrow-tab" data-tab="history">▥ 歷程</button><button class="tab narrow-tab" data-tab="schedule">◷ 排程</button><button class="tab narrow-tab" data-tab="settings">⚙ 設定</button><button class="tab wide-tab active" data-group="usage">● 狀態與歷程</button><button class="tab wide-tab" data-group="planning">◷ 排程與設定</button></nav>',
 '<div class="content">',
 '<main class="page visible" id="page-status">',
 '<p id="account" class="account" role="status" hidden></p>',
 '<p id="home-sync-status" class="sync-summary" role="status" aria-live="polite">跨裝置同步：確認中…</p>',
-'<section class="card quota"><div class="card-title"><strong>5 小時</strong><strong id="primary-percent">—</strong></div><div class="quota-chart" id="primary-chart"></div><div class="chart-readout" id="primary-chart-readout" aria-live="off"></div></section>',
-'<section class="card quota"><div class="card-title"><strong>週用量</strong><strong id="weekly-percent">—</strong></div><div class="quota-chart" id="weekly-chart"></div><div class="chart-readout" id="weekly-chart-readout" aria-live="off"></div></section>',
+'<section class="card quota"><div class="card-title"><strong>5 小時</strong><div class="quota-values"><span id="primary-deviation" class="quota-deviation"></span><strong id="primary-percent">—</strong></div></div><div class="quota-chart" id="primary-chart"></div><div class="chart-readout" id="primary-chart-readout" aria-live="off"></div></section>',
+'<section class="card quota"><div class="card-title"><strong>週用量 <small class="weekly-grid-note" title="依實測估計，非官方固定額度">每格≈15.6%</small></strong><div class="quota-values"><span id="weekly-deviation" class="quota-deviation"></span><strong id="weekly-percent">—</strong></div></div><div class="quota-chart" id="weekly-chart"></div><div class="chart-readout" id="weekly-chart-readout" aria-live="off"></div></section>',
 '<section class="card compact"><h2>下一次排程</h2><p id="status-next">尚未排程</p></section>',
 '<p id="trigger-preview" class="note">請先登入</p>',
 '<div class="button-row"><button id="check" class="action">更新狀態</button><button id="trigger" class="action" title="以最小 Codex 請求開始 5 小時用量視窗">開始 5h</button></div>',
 '<section class="card banked"><div class="card-title"><strong id="reset-title">Banked Reset</strong><button id="reset-action" class="banked-button">Banked Reset</button></div><div id="reset-expiry" class="meta"></div></section>',
-'<section class="card compact"><h2>Global Reset</h2><p id="global-reset">尚無資料 · codex-reset.com</p></section>',
+'<section class="card compact global-reset-card"><p class="global-reset-line"><strong>Global Reset</strong><span id="global-reset">尚無資料</span></p><p class="global-source-line"><span id="global-reset-source"></span><button id="open-global-reset-source" type="button" title="查看公開社群紀錄（非 OpenAI 官方）">codex-reset.com</button></p></section>',
 '</main>',
 '<main class="page" id="page-schedule">',
 '<p class="note" id="sync-plan-note" role="status" hidden></p>',
@@ -180,14 +180,14 @@ function renderSync(){
  else if(!current){
   details.push("主控待確認"+(s.leader?"（上次："+platform(s.leader)+"）":""));quality="warn";
  }else{
-  details.push("主控："+platform(s.leader)+(s.role==="leader"?"（本機）":"（另一裝置）"));
+  details.push("主控："+platform(s.leader));
   quality="ok";
-  if(s.history_complete===true){details.push("本機同步完成");}
+  if(s.history_complete===true){details.push("同步完成"+(s.updated_at?" "+fdate(new Date(s.updated_at*1000).toISOString()):""));}
   else if(s.has_more||((s.backlog??0)>0)){
    details.push("歷程同步中"+((s.backlog??0)>0?"（待傳 "+s.backlog+" 筆以上）":""));quality="warn";
   }else{details.push("歷程尚未確認");quality="warn";}
  }
- if(s?.enabled&&s.paired)details.push("最近同步："+(s.updated_at?fdate(new Date(s.updated_at*1000).toISOString()):"尚無紀錄"));
+ if(s?.enabled&&s.paired&&!(current&&s.history_complete===true))details.push("同步 "+(s.updated_at?fdate(new Date(s.updated_at*1000).toISOString()):"尚無紀錄"));
  if(!signed)details.push("請先登入 ChatGPT");
  const summary=details.join(" · ");
  $("sync-status").textContent=summary;
@@ -358,7 +358,7 @@ function updateHistoryRail(){
 function historyAtEnd(){return historyScroll.scrollHeight-historyScroll.clientHeight-historyScroll.scrollTop<6;}
 function historyDayKeys():string[]{
  const current=today(),d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate()-1);
- for(const row of [...samples,...events]){
+ for(const row of [...samples,...resetHistoryEvents(events,snapshot?.global?.last_reset_at,Date.now())]){
   const t=new Date(row.at);if(!Number.isFinite(t.getTime()))continue;t.setHours(0,0,0,0);
   if(t<d)d.setTime(t.getTime());
  }
@@ -496,6 +496,32 @@ function showPage(name:string){
 for(const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".tab"))){
  btn.onclick=()=>showPage(btn.dataset.tab??(btn.dataset.group==="planning"?"schedule":"status"));
 }
+// Deliberate horizontal swipe changes the four compact tabs. A chart tap
+// remains a readout; vertical gestures continue to native scroll controls.
+const swipeTabs=["status","history","schedule","settings"];
+const swipeSurface=document.querySelector<HTMLElement>(".content")!;
+let swipe:{x:number;y:number;axis:"x"|"y"|null}|null=null;
+swipeSurface.addEventListener("touchstart",e=>{
+ const target=e.target as Element;
+ if(wideLayout.matches||e.touches.length!==1||target.closest("button,input,select,textarea,label,a,[contenteditable]")){swipe=null;return;}
+ const t=e.touches[0];swipe={x:t.clientX,y:t.clientY,axis:null};
+},{capture:true,passive:true});
+swipeSurface.addEventListener("touchmove",e=>{
+ const g=swipe,t=e.touches[0];if(!g||!t||e.touches.length!==1){swipe=null;return;}
+ const dx=Math.abs(t.clientX-g.x),dy=Math.abs(t.clientY-g.y);
+ if(!g.axis&&(dx>12||dy>12))g.axis=dx>dy*1.3?"x":"y";
+ if(g.axis==="x"){if(e.cancelable)e.preventDefault();e.stopPropagation();}
+},{capture:true,passive:false});
+swipeSurface.addEventListener("touchend",e=>{
+ const g=swipe,t=e.changedTouches[0];swipe=null;
+ if(g?.axis!=="x"||!t)return;
+ const dx=t.clientX-g.x,dy=t.clientY-g.y;
+ if(Math.abs(dx)<50||Math.abs(dx)<Math.abs(dy)*1.3)return;
+ if(e.cancelable)e.preventDefault();e.stopPropagation();
+ const next=swipeTabs[swipeTabs.indexOf(page)+(dx<0?1:-1)];
+ if(next)showPage(next);
+},{capture:true,passive:false});
+swipeSurface.addEventListener("touchcancel",()=>{swipe=null;},{capture:true,passive:true});
 // Android native Back delegates to this handler before any activity navigation.
 Object.assign(window,{codexCreditsBack:():boolean=>{
  const dialogs=Array.from(document.querySelectorAll<HTMLDialogElement>("dialog[open]"));
@@ -532,7 +558,7 @@ function chartPalette(){return theme==="dark"||(theme==="system"&&matchMedia("(p
  ?{text:"#a6acb7",grid:"#3d424b",bg:"#1f2227"}:{text:"#737983",grid:"#e2e5ea",bg:"#ffffff"};}
 // Draw precise beginning/end markers instead of rounded fixed-hour ticks.
 type ReadoutPoint=readonly [number,number|null];
-type ReadoutSeries={label:string;points:readonly ReadoutPoint[]};
+type ReadoutSeries={label:string;points:readonly ReadoutPoint[];ideals?:readonly number[][][]};
 type ReadoutData={series:readonly ReadoutSeries[];start:number;end:number;ideal?:readonly number[][]};
 const chartReadoutData:Record<string,ReadoutData>={};
 const chartSelection:Record<string,number>={};
@@ -553,7 +579,12 @@ function updateChartReadout(id:string,target:number){
  if(chosen===nearest){
   for(const series of data.series){
    const value=series.points.find(row=>row[0]===nearest&&row[1]!==null)?.[1];
-   if(value!=null)parts.push(series.label+" "+Math.round(value)+"%");
+   if(value!=null){
+    const endpoints=series.ideals?.find(seg=>seg.length===2&&chosen>=seg[0][0]&&chosen<=seg[1][0]);
+    const remaining=endpoints&&endpoints[1][0]>endpoints[0][0]?endpoints[0][1]+(endpoints[1][1]-endpoints[0][1])*(chosen-endpoints[0][0])/(endpoints[1][0]-endpoints[0][0]):null;
+    const delta=remaining===null?null:Number((value-remaining).toFixed(1));
+    parts.push(series.label+" "+Math.round(value)+"%"+(delta===null?"":" ("+(delta>0?"+":"")+delta+"pp)"));
+   }
   }
  }else parts.push("無採樣");
  const ideal=data.ideal;
@@ -584,34 +615,43 @@ function bindChartReadout(id:string,chart:echarts.ECharts,data:ReadoutData){
  }
  if(chartSelection[id]!=null)updateChartReadout(id,chartSelection[id]);
 }
+function timelineMarks(start:number,end:number,now:number){
+ return resetMarkers(events,snapshot?.credits?.available??[],snapshot?.global?.last_reset_at,start,end,now).map(m=>{
+  const color=m.kind==="global"?"#9c77c9":m.kind==="used"?"#2d9e83":m.kind==="possible"?"#aa8b58":"#e05252";
+  return {xAxis:m.at,lineStyle:{color,width:1.5,type:"dashed" as const},
+   label:{show:true,formatter:m.label,position:((m.at-start)/(end-start)<.08?"insideEndBottom":"insideEndTop") as "insideEndTop"|"insideEndBottom",rotate:90,color,fontSize:9}};
+ });
+}
+function budgetMarks(){
+ return weeklyBudgetGuides().map(yAxis=>({yAxis,lineStyle:{color:"#e89134",width:1,opacity:.20,type:"solid" as const},label:{show:false}}));
+}
 function paintQuota(id:string,used:number|null|undefined,reset:string|null|undefined,weekly:boolean,confirmed:boolean){
  const chart=getChart(id),p=chartPalette();
  const until=reset?Date.parse(reset):NaN,span=weekly?7*24*3600000:FIVE_HOUR_MS;
  const resetKnown=Number.isFinite(until)&&until>0;
- const start=resetKnown?until-span:0;
+ const now=Date.now();
+ const valid=resetKnown&&(weekly||confirmed);
+ const idleTimeline=!valid&&!weekly&&!!snapshot?.signed_in&&!!resetKnown;
+ const start=valid?until-span:idleTimeline?now-FIVE_HOUR_MS:0;
+ const end=valid?until:idleTimeline?now+FIVE_HOUR_MS:0;
+ const hasTimeline=valid||idleTimeline;
  const source=resetKnown?samples.filter(x=>{
   const t=Date.parse(x.at),r=weekly?x.weekly_reset:x.five_reset;
   return t>=start-60000&&t<=until+60000&&r&&Math.abs(Date.parse(r)-until)<=120000;
  }):[];
  // Unconfirmed reset_at can be a sliding placeholder. A sample alone
  // must not create 04:47–09:47 boundaries on the status card.
- const valid=resetKnown&&(weekly||confirmed);
  const color=weekly?"#e89134":"#2f80ed";
  const observed=historyObservationLines(source,valid&&!weekly?[{start,end:until,estimated:false}]:[],start,until+60001,snapshot?.settings.sampling_minutes??10);
  const actual=weekly?observed.weekly:observed.active;
  // Unconfirmed historical samples never justify an invented ideal 5h slope.
  const ideal=valid&&(weekly||confirmed)?[[start,100],[until,0]]:[];
- const now=Date.now();
- const inWindow=valid&&now>=start&&now<=until;
- const exp=weekly?nearestCredit(snapshot?.credits?.available??[],now):undefined;
- const expTime=exp?Date.parse(exp.expires_at):NaN;
- const creditMarker=valid&&weekly&&expTime>start&&expTime<until?
-  [{xAxis:expTime,lineStyle:{color:"#e05252",width:2,type:"dashed"},
-    label:{show:true,formatter:"券到期",position:"insideEndTop",color:"#e05252",fontSize:10}}]:[];
- const ticks=valid?timelineTicks(start,until,weekly):[];
- const tickLabels=quotaInteriorTicks(ticks,start,until,chart.getWidth(),weekly).map(t=>({
+ const inWindow=hasTimeline&&now>=start&&now<=end;
+ const marks=hasTimeline?timelineMarks(start,end,now):[];
+ const ticks=hasTimeline?timelineTicks(start,end,weekly):[];
+ const tickLabels=quotaInteriorTicks(ticks,start,end,chart.getWidth(),weekly).map(t=>({
   type:"text",silent:true,bottom:0,
-  left:Math.max(3,Math.min(chart.getWidth()-38,5+(chart.getWidth()-10)*(t-start)/span-(weekly?14:9))),
+  left:Math.max(3,Math.min(chart.getWidth()-38,5+(chart.getWidth()-10)*(t-start)/(end-start)-(weekly?14:9))),
   style:{text:weekly?new Date(t).toLocaleDateString("zh-TW",{month:"numeric",day:"numeric"}):
     new Date(t).toLocaleTimeString("zh-TW",{hour:"2-digit",minute:"2-digit",hour12:false}),
    fill:p.text,fontSize:9}
@@ -623,19 +663,19 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
  chart.setOption({
   backgroundColor:"transparent",animation:false,
   grid:{left:5,right:5,top:6,bottom:20,containLabel:false},
-  xAxis:{type:"time",min:valid?start:undefined,max:valid?until:undefined,
-   axisLine:{show:false},splitLine:{show:!valid,lineStyle:{color:p.grid}},axisLabel:{show:!valid},axisTick:{show:false}},
+  xAxis:{type:"time",min:hasTimeline?start:undefined,max:hasTimeline?end:undefined,
+   axisLine:{show:false},splitLine:{show:!hasTimeline,lineStyle:{color:p.grid}},axisLabel:{show:!hasTimeline},axisTick:{show:false}},
   yAxis:{type:"value",min:0,max:100,interval:50,axisLabel:{show:false},axisLine:{show:false},axisTick:{show:false},splitLine:{lineStyle:{color:p.grid}}},
   tooltip:{trigger:"axis",triggerOn:coarsePointer.matches?"click":"mousemove|click",showContent:false,
     axisPointer:{type:"line",snap:false,label:{show:false}}},
   series:[
    {name:"理想剩餘",type:"line",data:ideal,showSymbol:false,silent:true,lineStyle:{color,type:"dashed",width:1.5,opacity:.8}},
    {name:"實際剩餘",type:"line",data:valid?actual:[],showSymbol:false,connectNulls:false,lineStyle:{width:2.4,color},itemStyle:{color},
-    markLine:valid?{symbol:["none","none"],silent:true,label:{show:false},
+    markLine:hasTimeline?{symbol:["none","none"],silent:true,label:{show:false},
       lineStyle:{color:p.grid,width:1,type:"solid"},
-      data:[{xAxis:start},{xAxis:until},...ticks.map(t=>({xAxis:t})),...creditMarker,...(inWindow?[{xAxis:now,lineStyle:{color:p.text,type:"dashed",width:1}}]:[])]}:undefined}
+      data:[{xAxis:start},{xAxis:end},...ticks.map(t=>({xAxis:t})),...(weekly?budgetMarks():[]),...marks,...(inWindow?[{xAxis:now,lineStyle:{color:p.text,type:"dashed",width:1}}]:[])]}:undefined}
   ],
-  graphic:valid?[boundary(start,false),...tickLabels,boundary(until,true)]:[{
+  graphic:hasTimeline?[boundary(start,false),...tickLabels,boundary(end,true),...(idleTimeline?[{type:"text",silent:true,right:10,top:"40%",style:{text:"尚未啟動 · 前後各 5h 時間軸",fill:p.text,fontSize:10}}]:[])]:[{
    type:"text",left:10,top:"45%",style:{text:
     !snapshot?.signed_in?"請先登入":
     !snapshot?.usage?.checked_at?"正在取得最新用量…":
@@ -643,7 +683,7 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
     weekly?"未啟動":"尚未啟動 · 等待觸發",fill:p.text,fontSize:11}
   }]
  },true);
- bindChartReadout(id,chart,{start,end:until,series:[{label:"實際",points:valid?actual:[]}],ideal});
+ bindChartReadout(id,chart,{start,end,series:[{label:"實際",points:valid?actual:[],ideals:ideal.length?[ideal]:[]}],ideal});
 }
 function paintHistory(id:string,dateKey:string){
  const chart=getChart(id),p=chartPalette();
@@ -664,12 +704,10 @@ function paintHistory(id:string,dateKey:string){
   top:Math.max(0,chart.getHeight()-14),
   style:{text:clockLabel(t),fill:p.text,fontSize:9}
  }));
- const globalTime=snapshot?.global?.last_reset_at?Date.parse(snapshot.global.last_reset_at):NaN;
- const globalMark=Number.isFinite(globalTime)&&globalTime>=start&&globalTime<end?
-  {xAxis:globalTime,lineStyle:{type:"dashed",color:"#999",width:1}}:null;
  const markData=[...new Set([...guides,...boundaries])].sort((a,b)=>a-b).map(t=>({
-  xAxis:t,lineStyle:{type:"solid",color:p.grid,width:1.3}
+  xAxis:t,lineStyle:{type:"solid" as const,color:p.grid,width:1.3}
  }));
+ const resets=timelineMarks(start,end,now);
  const palette=[["5 小時","#2f80ed"],["週用量","#e89134"],["未確認","#8d929c"]] as const;
  const weeklyIdeal=()=>weeklyWindows.map(w=>({
   name:"週用量理想",type:"line",showSymbol:false,silent:true,
@@ -699,15 +737,14 @@ function paintHistory(id:string,dateKey:string){
    ...weeklyIdeal(),
    {name:"5 小時",type:"line",data:lines.active,showSymbol:false,connectNulls:false,
     lineStyle:{color:palette[0][1],width:2},itemStyle:{color:palette[0][1]},
-    markLine:markData.length?{symbol:["none","none"],silent:true,label:{show:false},data:markData}:undefined},
+    markLine:{symbol:["none","none"],silent:true,label:{show:false},data:[...markData,...budgetMarks(),...resets]}},
    {name:"未確認",type:"line",data:lines.idle,showSymbol:false,connectNulls:false,
     lineStyle:{color:palette[2][1],width:1.6},itemStyle:{color:palette[2][1]}},
    {name:"週用量",type:"line",data:lines.weekly,showSymbol:false,connectNulls:false,
-    lineStyle:{color:palette[1][1],width:2},itemStyle:{color:palette[1][1]},
-    markLine:globalMark?{symbol:["none","none"],silent:true,label:{show:false},data:[globalMark]}:undefined}
+    lineStyle:{color:palette[1][1],width:2},itemStyle:{color:palette[1][1]}}
   ]
  },true);
- bindChartReadout(id,chart,{start,end,series:[{label:"5h",points:lines.active},{label:"未確認",points:lines.idle},{label:"週",points:lines.weekly}]});
+ bindChartReadout(id,chart,{start,end,series:[{label:"5h",points:lines.active,ideals:windows.map(w=>idealSegment(w,start,end))},{label:"未確認",points:lines.idle},{label:"週",points:lines.weekly,ideals:weeklyWindows.map(w=>idealQuotaSegment(w,start,Math.min(end,now),7*24*3600000))}]});
 }
 function draw(){
  if(!snapshot)return;
@@ -733,10 +770,11 @@ function render(){
  account.hidden=s.signed_in&&!authInvalid&&!updating&&!s.error;
  account.textContent=!s.signed_in?"請前往設定登入":authInvalid?"登入已失效，請重新登入":
   updating?"更新中…":s.error?"更新失敗，保留上次採樣":"";
- ($("top-refresh") as HTMLButtonElement).disabled=updating||!s.signed_in;
  ($("check") as HTMLButtonElement).disabled=updating||!s.signed_in;
  $("primary-percent").textContent=percent(u?.five_hour);
  $("weekly-percent").textContent=percent(u?.weekly);
+ $("primary-deviation").textContent=deviationLabel(quotaDeviation(u?.five_hour,u?.checked_at,u?.five_reset,FIVE_HOUR_MS,!!u?.primary_confirmed));
+ $("weekly-deviation").textContent=deviationLabel(quotaDeviation(u?.weekly,u?.checked_at,u?.weekly_reset,7*24*3600000,true));
  $("status-next").textContent=mode==="off"?"已關閉 · 尚未排程":
    (mode==="auto"?"Reset 後自動 · ":"錨點＋接續 · ")+(s.next?fdate(new Date(s.next.at*1000).toISOString())+" · "+s.next.reason:"尚未排程");
  const confirmed=!!u?.primary_confirmed&&!!u.five_reset&&new Date(u.five_reset).getTime()>Date.now();
@@ -747,20 +785,21 @@ function render(){
    confirmed?"5h 視窗已確認啟動 · 下次可開始："+fdate(u?.five_reset):
    "5h 尚未確認啟動 · 可立即開始（目前重置時間可能只是預估）";
  ($("trigger") as HTMLButtonElement).disabled=!s.signed_in||stale||confirmed||!u?.allowed||u?.weekly===100;
- const credits=s.credits;const available=credits?.count??0;
+ const credits=s.credits;const active=activeCreditsByExpiry(credits?.available??[]);const available=active.length;
  const banked=bankedResetEligibility(u);
  $("reset-title").textContent="Banked Reset ×"+available+(s.armed?" · 待命":"");
  $("reset-action").textContent=s.signed_in&&!stale&&banked.eligible?"使用 Banked Reset":"管理 Banked Reset";
  ($("reset-action") as HTMLButtonElement).hidden=available<=0&&!s.armed;
- const active=activeCreditsByExpiry(credits?.available??[]);
  const bankedNote=stale?"用量尚未更新，立即使用前須取得最新用量":
   !banked.known?"目前缺少可核對的用量資料":
-  !banked.eligible?"目前無須重置：官方規定適用額度須低於 80% 剩餘":"";
+  !banked.eligible?"適用額度需低於 80% 剩餘":"";
  $("reset-expiry").textContent=(s.armed?"用盡後自動重置\n":"")+
   (active.length?active.map((c,i)=>(i+1)+". 到期 "+fdate(c.expires_at)+" · 剩 "+bankedCountdown(c.expires_at)).join("\n"):
-   "目前沒有有效的 Banked Reset")+(bankedNote?"\n"+bankedNote:"");
+   "目前沒有有效的 Banked Reset")+(available&&bankedNote?"\n"+bankedNote:"");
  const global=s.global;
- $("global-reset").textContent=globalResetSummary(global);
+ const [globalTop,...globalBottom]=globalResetSummary(global).split("\n");
+ $("global-reset").textContent=globalTop.replace(" · codex-reset.com","");
+ $("global-reset-source").textContent=globalBottom.join(" ").replace(/ · 來源 codex-reset\.com$/,"").replace(/^ · /,"")||"公開紀錄";
  ($("mode") as HTMLSelectElement).value=mode;
  const policy=s.settings.missed_anchor_policy??"next_slot";
  ($("missed-policy") as HTMLSelectElement).value=policy;
@@ -809,7 +848,7 @@ function render(){
 }
 function renderEvents(){
  const box=$("event-list");box.replaceChildren();
- const feed=buildHistoryFeed(samples,events,Date.now());
+ const feed=buildHistoryFeed(samples,resetHistoryEvents(events,snapshot?.global?.last_reset_at,Date.now()),Date.now());
  const append=(item:{at:string;kind:"event"|"sample";detail:string})=>{
   const line=document.createElement("div");
   line.className="event-item";
@@ -891,7 +930,8 @@ const foregroundUpdate=()=>{if(!document.hidden){
 }};
 document.addEventListener("visibilitychange",foregroundUpdate);
 window.addEventListener("focus",foregroundUpdate);
-$("top-refresh").onclick=refresh;$("check").onclick=refresh;
+$("check").onclick=refresh;
+$("open-global-reset-source").onclick=async()=>{try{await call("open_global_reset_source");}catch{toast("無法開啟 codex-reset.com");}};
 $("trigger").onclick=async()=>{
  if(!confirm("將發送最小 Codex 請求，嘗試開始新的 5h 視窗；若已有有效視窗，不會重新開始，且可能消耗用量。確定送出？"))return;
  const button=$("trigger") as HTMLButtonElement;

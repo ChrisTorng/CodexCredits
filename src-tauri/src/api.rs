@@ -23,10 +23,79 @@ pub fn banked_reset_eligible(usage:&Usage)->bool{
  let qualifies=|used:Option<f64>|used.is_some_and(|v|v.is_finite()&&v>20.&&v<=100.);
  (covered_five&&qualifies(usage.five_hour))||qualifies(usage.weekly)
 }
-#[derive(Debug,Clone,Serialize,Deserialize,Default)]
+#[derive(Debug,Clone,Serialize,Deserialize,Default,PartialEq)]
 pub struct Credit {pub id:String,pub title:String,pub description:String,pub expires_at:String}
-#[derive(Debug,Clone,Serialize,Deserialize,Default)]
-pub struct Credits {pub count:i64,pub available:Vec<Credit>}
+#[derive(Debug,Clone,Serialize,Deserialize,Default,PartialEq)]
+pub struct RetiredCredit {
+ pub id:String,pub expires_at:String,pub at:String,pub kind:String,pub source:String,
+}
+#[derive(Debug,Clone,Serialize,Deserialize,Default,PartialEq)]
+pub struct Credits {
+ pub count:i64,pub available:Vec<Credit>,
+ #[serde(default)] pub checked_at:Option<String>,
+ #[serde(default)] pub retired:Vec<RetiredCredit>,
+}
+pub fn stamp(value:&str)->i64{
+ chrono::DateTime::parse_from_rfc3339(value).ok().map(|d|d.timestamp_millis()).unwrap_or(0)
+}
+impl Credits{
+ pub fn observed_at(&self)->i64{self.checked_at.as_deref().map(stamp).unwrap_or(0)}
+ /// Credits are independent of quota sampling. A missing/stale peer timestamp
+ /// cannot overwrite a newer official observation. Union confirmed terminal
+ /// IDs even when a report's list is older; never resurrect a used credit.
+ pub fn merged(old:Option<&Self>,incoming:&Self,now_ms:i64)->Self{
+  let old_at=old.map(Self::observed_at).unwrap_or(0);
+  let new_at=incoming.observed_at();
+  let newer=new_at>0&&new_at>=old_at&&new_at<=now_ms+300_000;
+  let mut result=if old.is_none()||newer{incoming.clone()}else{old.unwrap().clone()};
+  let mut retired=std::collections::BTreeMap::<String,RetiredCredit>::new();
+  for r in old.into_iter().flat_map(|c|c.retired.iter()).chain(incoming.retired.iter()){
+   let at=stamp(&r.at);let expiry=stamp(&r.expires_at);
+   if r.id.is_empty()||!matches!(r.kind.as_str(),"used"|"expired")||at<=0||at>now_ms+300_000||now_ms-at.max(expiry)>30*86400_000{continue}
+   match retired.get(&r.id){
+    Some(prev) if prev.kind=="used"&&(r.kind!="used"||stamp(&prev.at)<=at)=>{},
+    Some(prev) if prev.kind==r.kind&&stamp(&prev.at)<=at=>{},
+    _=>{retired.insert(r.id.clone(),r.clone());}
+   }
+  }
+  // The exact deadline is known, but meeting it without a confirmed use is
+  // only last-known expiry evidence. Never infer consumption from absence.
+  if newer{
+   if let Some(prev)=old{
+    for credit in &prev.available{
+     let expiry=stamp(&credit.expires_at);
+     if expiry>0&&expiry<=new_at&&!retired.contains_key(&credit.id){
+      retired.insert(credit.id.clone(),RetiredCredit{id:credit.id.clone(),expires_at:credit.expires_at.clone(),
+       at:credit.expires_at.clone(),kind:"expired".into(),source:"OpenAI deadline (last observed available)".into()});
+     }
+    }
+   }
+  }
+  for credit in &result.available{
+   let expiry=stamp(&credit.expires_at);
+   if expiry>0&&expiry<=now_ms&&!retired.contains_key(&credit.id){
+    retired.insert(credit.id.clone(),RetiredCredit{id:credit.id.clone(),expires_at:credit.expires_at.clone(),
+     at:credit.expires_at.clone(),kind:"expired".into(),source:"OpenAI deadline (last observed available)".into()});
+   }
+  }
+  result.available.retain(|c|!retired.contains_key(&c.id));
+  result.available.sort_by(|a,b|stamp(&a.expires_at).cmp(&stamp(&b.expires_at)).then(a.id.cmp(&b.id)));
+  result.count=result.available.len() as i64;
+  result.retired=retired.into_values().collect();
+  result
+ }
+ pub fn confirmed_used(&self,credit:&Credit,at:&str,source:&str)->Self{
+  let mut next=self.clone();
+  next.checked_at=Some(at.to_owned());
+  next.retired.push(RetiredCredit{id:credit.id.clone(),expires_at:credit.expires_at.clone(),at:at.into(),kind:"used".into(),source:source.into()});
+  Self::merged(Some(self),&next,stamp(at))
+ }
+ // Only logical list/lifecycle changes require an independent relay record;
+ // the leader's periodic snapshot carries ordinary observation timestamps.
+ pub fn changed(&self,old:Option<&Self>)->bool{
+  old.is_none_or(|old|old.observed_at()==0||old.available!=self.available||old.retired!=self.retired)
+ }
+}
 #[derive(Debug,Clone,Serialize,Deserialize,Default)]
 pub struct Global {pub last_reset_at:Option<String>,pub age_days:Option<f64>,pub p24:Option<i64>,pub p48:Option<i64>,pub avg_days:Option<f64>,pub median_days:Option<f64>,pub median_estimate_at:Option<String>}
 fn bucket(root:&Value,name:&str)->(Option<f64>,Option<String>){
@@ -79,6 +148,7 @@ pub async fn fetch_credits(token:&str,account_id:Option<&str>)->Result<Credits,S
  #[cfg(not(target_os="android"))]
  {
 
+ let checked_at=chrono::Utc::now().to_rfc3339();
  let client=http()?;
  let response=authorized(&client,RESET_URL,token,account_id).send().await.map_err(|e|e.to_string())?;
  if !response.status().is_success(){return Err(format!("Banked Reset HTTP {}",response.status()));}
@@ -90,7 +160,7 @@ pub async fn fetch_credits(token:&str,account_id:Option<&str>)->Result<Credits,S
     description:v["description"].as_str().unwrap_or("").into(),
     expires_at:v["expires_at"].as_str().unwrap_or("").into()
   })).collect();
- Ok(Credits{count:json["available_count"].as_i64().unwrap_or(available.len() as i64),available})
+ Ok(Credits{count:json["available_count"].as_i64().unwrap_or(available.len() as i64),available,checked_at:Some(checked_at),retired:Vec::new()})
  }
 }
 pub async fn consume_credit(token:&str,account_id:Option<&str>,credit_id:&str)->Result<i64,String>{
@@ -196,6 +266,41 @@ pub async fn ntfy_send(topic:&str,title:&str,message:&str)->Result<(),String>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn stale_credit_list_never_resurrects_consumed_id(){
+  let at=1800000000000;
+  let iso=|ms|chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339();
+  let a=Credit{id:"a".into(),expires_at:iso(at+3600_000),..Default::default()};
+  let b=Credit{id:"b".into(),expires_at:iso(at+7200_000),..Default::default()};
+  let initial=Credits{count:2,available:vec![a.clone(),b.clone()],checked_at:Some(iso(at)),..Default::default()};
+  let terminal=initial.confirmed_used(&a,&iso(at+1000),"desktop");
+  assert_eq!(terminal.available,vec![b.clone()]);
+  let delayed=Credits::merged(Some(&terminal),&initial,at+2000);
+  assert_eq!(delayed.available,vec![b.clone()]);
+  // Eventual-consistency GET still reporting 'a' cannot undo confirmed use.
+  let mut official=initial.clone();official.checked_at=Some(iso(at+3000));
+  assert_eq!(Credits::merged(Some(&terminal),&official,at+3000).available,vec![b]);
+  let legacy=Credits{count:2,available:initial.available.clone(),..Default::default()};
+  assert_eq!(Credits::merged(Some(&terminal),&legacy,at+4000).count,1);
+  // A follower's terminal proof is retained even with a newer list already present.
+  let merged=Credits::merged(Some(&official),&terminal,at+4000);
+  assert_eq!(merged.count,1);assert_eq!(merged.retired[0].kind,"used");
+  assert_eq!(merged.observed_at(),at+3000);
+ }
+ #[test]fn expiry_is_exact_and_confirmed_use_wins_over_inferred_deadline(){
+  let at=1800000000000;
+  let iso=|ms|chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339();
+  let a=Credit{id:"a".into(),expires_at:iso(at+1000),..Default::default()};
+  let initial=Credits{count:1,available:vec![a.clone()],checked_at:Some(iso(at)),..Default::default()};
+  let absent=Credits{count:0,available:vec![],checked_at:Some(iso(at+500)),..Default::default()};
+  assert!(Credits::merged(Some(&initial),&absent,at+500).retired.is_empty());
+  let expired=Credits::merged(Some(&initial),&initial,at+1000);
+  assert_eq!(expired.count,0);assert_eq!(expired.retired[0].kind,"expired");
+  assert_eq!(expired.retired[0].at,a.expires_at);
+  let used=initial.confirmed_used(&a,&iso(at+500),"android");
+  let merged=Credits::merged(Some(&expired),&used,at+1000);
+  assert_eq!(merged.retired[0].kind,"used");
+  assert_eq!(merged.retired[0].at,iso(at+500));
+ }
  #[test]fn remaining_is_reverse_of_usage(){let v=serde_json::json!({"primary_window":{"used_percent":27.0,"reset_at":1740000000}});let(p,r)=bucket(&v,"primary_window");assert_eq!(100.-p.unwrap(),73.);assert!(r.is_some());}
  #[test]fn inactive_missing_window_is_none(){let(p,r)=bucket(&Value::Null,"primary_window");assert_eq!(p,None);assert_eq!(r,None);}
  #[test]fn streamed_trigger_must_finish_before_reporting_success(){

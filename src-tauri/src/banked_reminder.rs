@@ -30,7 +30,7 @@ mod tests{
   let credits=Credits{count:2,available:vec![
    Credit{id:"z".into(),title:"".into(),description:"".into(),expires_at:"2026-11-02T00:00:00Z".into()},
    Credit{id:"a".into(),title:"".into(),description:"".into(),expires_at:"2026-11-02T00:00:00Z".into()}
-  ]};
+  ],..Default::default()};
   let now=DateTime::parse_from_rfc3339("2026-10-30T00:00:00Z").unwrap().timestamp();
   assert_eq!(nearest(&credits,now).unwrap().0.id,"a");
  }
@@ -38,7 +38,7 @@ mod tests{
   let credits=Credits{count:2,available:vec![
    Credit{id:"later".into(),title:"".into(),description:"".into(),expires_at:"2026-11-20T00:00:00Z".into()},
    Credit{id:"first".into(),title:"".into(),description:"".into(),expires_at:"2026-11-02T00:00:00Z".into()}
-  ]};
+  ],..Default::default()};
   let now=DateTime::parse_from_rfc3339("2026-10-30T00:00:00Z").unwrap().timestamp();
   assert_eq!(nearest(&credits,now).unwrap().0.id,"first");
  }

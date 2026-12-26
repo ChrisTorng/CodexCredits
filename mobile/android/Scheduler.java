@@ -399,72 +399,70 @@ final class Scheduler {
         }
     }
 
-    private static void refreshResetCredits(Context c,CodexClient cli,boolean force){
+    static void refreshResetCredits(Context c,CodexClient cli,boolean force){
         SharedPreferences p=prefs(c);
-        long now=System.currentTimeMillis();
-        long last=p.getLong(KEY_RESET_LAST_CHECK,0);
-        if(!force && now-last<10*60_000L)return;
+        long started=System.currentTimeMillis();
+        if(!force&&started-p.getLong(KEY_RESET_LAST_CHECK,0)<10*60_000L)return;
         try{
+            String account=new SecureStore(c).get("account_id");
             CodexClient.ResetCredits credits=cli.getResetCredits();
-            CodexClient.ResetCredit first=credits.first();
-            JSONArray portableCredits=new JSONArray();
-            for(CodexClient.ResetCredit item:credits.available)portableCredits.put(new JSONObject()
-                .put("id",item.id).put("title",item.title).put("description",item.description).put("expires_at",item.expiresAt));
-            p.edit().putString("sync_credits_json",new JSONObject().put("count",credits.availableCount)
-                .put("available",portableCredits).toString()).apply();
-            SharedPreferences.Editor e=p.edit()
-                    .putInt(KEY_RESET_AVAILABLE,credits.availableCount)
-                    .putLong(KEY_RESET_LAST_CHECK,now)
-                    .putString(KEY_RESET_ERROR,"");
-            StringBuilder expiryList=new StringBuilder();
-            int ordinal=1;
-            for(CodexClient.ResetCredit credit:credits.available){
-                if(credit==null)continue;
-                if(expiryList.length()>0)expiryList.append("\n");
-                expiryList.append(ordinal++).append("|")
-                        .append(credit.expiresAt==null?"":credit.expiresAt);
+            if(account==null||!account.equals(new SecureStore(c).get("account_id")))return;
+            boolean wasArmed=isBankedResetArmed(c);
+            applyCreditState(c,CreditSyncState.official(credits,started));
+            p.edit().putLong(KEY_RESET_LAST_CHECK,started).putString(KEY_RESET_ERROR,"").apply();
+            BankedExpiryMonitor.check(c,credits);
+            if(wasArmed&&!isBankedResetArmed(c)){
+                record(c,"Banked Reset 已失效或到期，取消自動待命");
+                notifyNtfy(c,"Codex Banked Reset 待命取消","預存重置已到期或不再可用");
             }
-            e.putString(KEY_RESET_EXPIRIES,expiryList.toString());
-            if(first!=null){
-                e.putString(KEY_RESET_CREDIT_ID,first.id)
-                        .putString(KEY_RESET_TITLE,first.title==null?"Full reset":first.title)
-                        .putString(KEY_RESET_DESCRIPTION,first.description==null?"":first.description)
-                        .putString(KEY_RESET_EXPIRES,first.expiresAt==null?"":first.expiresAt);
-            }else{
-                e.remove(KEY_RESET_CREDIT_ID).remove(KEY_RESET_TITLE)
-                        .remove(KEY_RESET_DESCRIPTION).remove(KEY_RESET_EXPIRES)
-                        .remove(KEY_RESET_EXPIRIES);
-            }
-            e.apply();
             UsageHistory.recordSnapshot(c,snapshot(c));
-            // Cancel an armed one-shot only when a successful server refresh
-            // proves that its selected credit no longer exists.
-            if(isBankedResetArmed(c)){
-                String selected=p.getString(KEY_BANKED_ARMED_ID,"");
-                boolean stillAvailable=false;
-                for(CodexClient.ResetCredit item:credits.available){
-                    if(item.active() && selected.equals(item.id)){stillAvailable=true;break;}
-                }
-                if(!stillAvailable){
-                    synchronized(BANKED_RESET_LOCK){
-                        if(isBankedResetArmed(c) &&
-                                selected.equals(p.getString(KEY_BANKED_ARMED_ID,""))){
-                            clearArmedBankedReset(c);
-                            record(c,"Banked Reset 已失效或到期，取消自動待命");
-                            notifyNtfy(c,"Codex Banked Reset 待命取消",
-                                    "預存重置已到期或不再可用");
-                        }
-                    }
-                }
-            }
         }catch(Exception e){
-            p.edit()
-                    .putInt(KEY_RESET_AVAILABLE,0)
-                    .remove(KEY_RESET_CREDIT_ID)
-                    .putLong(KEY_RESET_LAST_CHECK,now)
-                    .putString(KEY_RESET_ERROR,safe(e))
-                    .apply();
-            UsageHistory.recordSnapshot(c,snapshot(c));
+            // A transport failure is not an official empty credit list.
+            p.edit().putLong(KEY_RESET_LAST_CHECK,started).putString(KEY_RESET_ERROR,safe(e)).apply();
+        }
+    }
+
+    static JSONObject applyCreditState(Context c,JSONObject incoming)throws Exception{
+        // Keep this short lock independent of DeviceSync and BANKED_RESET_LOCK:
+        // callers may be exchanging a snapshot while an official GET is running.
+        synchronized(CreditSyncState.class){
+            SharedPreferences p=prefs(c);
+            String account=new SecureStore(c).get("account_id");
+            if(account==null||account.isEmpty())return null;
+            String owner=creditOwner(account);
+            JSONObject old=syncCreditsRaw(c);
+            JSONObject result=CreditSyncState.merge(old,incoming,System.currentTimeMillis());
+            if(result==null)return null;
+            if(old!=null&&old.toString().equals(result.toString())&&owner.equals(p.getString("sync_credits_owner","")))return result;
+            JSONArray a=result.getJSONArray("available");
+            JSONObject first=a.optJSONObject(0);
+            SharedPreferences.Editor e=p.edit().putString("sync_credits_owner",owner).putString("sync_credits_json",result.toString())
+                .putInt(KEY_RESET_AVAILABLE,result.optInt("count"));
+            StringBuilder expiries=new StringBuilder();
+            for(int i=0;i<a.length();i++){
+                if(i>0)expiries.append("\n");
+                expiries.append(i+1).append("|").append(a.getJSONObject(i).optString("expires_at"));
+            }
+            e.putString(KEY_RESET_EXPIRIES,expiries.toString());
+            e.putString(KEY_RESET_CREDIT_ID,first==null?"":first.optString("id"))
+                .putString(KEY_RESET_TITLE,first==null?"":first.optString("title"))
+                .putString(KEY_RESET_DESCRIPTION,first==null?"":first.optString("description"))
+                .putString(KEY_RESET_EXPIRES,first==null?"":first.optString("expires_at"));
+            if(CreditSyncState.observed(result)>0&&isBankedResetArmed(c)){
+                String id=p.getString(KEY_BANKED_ARMED_ID,"");
+                boolean exists=false;
+                for(int i=0;i<a.length();i++)if(id.equals(a.getJSONObject(i).optString("id")))exists=true;
+                if(!exists)e.remove(KEY_BANKED_ARMED).remove(KEY_BANKED_ARMED_ID);
+            }
+            if(!e.commit())throw new IllegalStateException("同步 Banked Reset 儲存失敗");
+            return result;
+        }
+    }
+    static void clearCreditState(Context c){
+        synchronized(CreditSyncState.class){
+            prefs(c).edit().remove("sync_credits_json").remove("sync_credits_owner").remove(KEY_RESET_AVAILABLE).remove(KEY_RESET_CREDIT_ID)
+                .remove(KEY_RESET_TITLE).remove(KEY_RESET_DESCRIPTION).remove(KEY_RESET_EXPIRES).remove(KEY_RESET_EXPIRIES)
+                .remove(KEY_RESET_LAST_CHECK).remove(KEY_RESET_ERROR).remove(KEY_BANKED_ARMED).remove(KEY_BANKED_ARMED_ID).commit();
         }
     }
 
@@ -481,6 +479,7 @@ final class Scheduler {
         synchronized(BANKED_RESET_LOCK){
             try{
                 CodexClient cli=new CodexClient(c);
+                String account=new SecureStore(c).get("account_id");
                 // Always re-check server-side state immediately before spending a credit.
                 CodexClient.Quota live=cli.getQuota();
                 storeQuota(c,live,false);
@@ -512,13 +511,18 @@ final class Scheduler {
                     return false;
                 }
 
+                if(account==null||!account.equals(new SecureStore(c).get("account_id")))return false;
                 CodexClient.ResetResult result=cli.consumeResetCredit(credit.id,!automatic,allowPartial);
+                if(!account.equals(new SecureStore(c).get("account_id")))return result.windowsReset>0;
                 if(result.windowsReset<=0){
                     refreshResetCredits(c,cli,true);
                     record(c,"Reset 未套用：伺服器沒有刷新任何用量視窗");
                     return false;
                 }
 
+                // Save the exact confirmed terminal ID before querying again; a
+                // stale pending GET or a peer snapshot must not resurrect it.
+                applyCreditState(c,CreditSyncState.used(syncCredits(c),credit,System.currentTimeMillis()));
                 // A successful manual redemption also fulfills any armed request.
                 clearArmedBankedReset(c);
                 prefs(c).edit().putBoolean(KEY_PRIMARY_CONFIRMED,false).apply();
@@ -534,6 +538,7 @@ final class Scheduler {
                     if(MODE_AUTO.equals(mode(c)))scheduleAutoFromQuota(c,fresh);
                     else if(MODE_CUSTOM.equals(mode(c)))scheduleNextCustom(c,System.currentTimeMillis()+1_000L);
                 }catch(Exception e){record(c,"重置後更新用量失敗: "+safe(e));}
+                DeviceSync.afterSample(c);
                 notifyNtfy(c,automatic?"Codex Banked Reset 自動完成":"Codex Reset 完成",
                         "已重置 "+result.windowsReset+" 個 usage window");
                 return true;
@@ -1712,18 +1717,36 @@ final class Scheduler {
             .put("resume_retry_at",seconds(p,KEY_RESUME_NEXT_AT)).put("plan",plan)
             .put("armed_credit_id",isBankedResetArmed(c)?nullable(p.getString(KEY_BANKED_ARMED_ID,"")):JSONObject.NULL);
     }
-    static JSONObject syncCredits(Context c)throws Exception{
+    private static String creditOwner(String account)throws Exception{
+        byte[] h=java.security.MessageDigest.getInstance("SHA-256").digest(
+            ("CodexCredits bank owner v1\0"+account).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return android.util.Base64.encodeToString(h,android.util.Base64.NO_WRAP);
+    }
+    private static JSONObject syncCreditsRaw(Context c)throws Exception{
+        String account=new SecureStore(c).get("account_id");
+        if(account==null||account.isEmpty())return null;
+        String owner=prefs(c).getString("sync_credits_owner","");
+        if(!owner.isEmpty()&&!owner.equals(creditOwner(account)))return null;
         String raw=prefs(c).getString("sync_credits_json","");
+
         if(!raw.isEmpty())return new JSONObject(raw);
-        Snapshot s=snapshot(c);JSONArray a=new JSONArray();
+        Snapshot s=snapshot(c);
+        if(s.resetCreditId.isEmpty()&&prefs(c).getLong(KEY_RESET_LAST_CHECK,0)<=0)return null;
+        JSONArray a=new JSONArray();
         if(!s.resetCreditId.isEmpty())a.put(new JSONObject().put("id",s.resetCreditId)
             .put("title",s.resetTitle).put("description",s.resetDescription).put("expires_at",s.resetExpires));
         return new JSONObject().put("count",s.resetAvailableCount).put("available",a);
     }
+    static JSONObject syncCredits(Context c)throws Exception{
+        JSONObject raw=syncCreditsRaw(c);
+        return raw==null?null:applyCreditState(c,raw);
+    }
     static JSONObject syncSnapshot(Context c)throws Exception{
         JSONObject usage=LegacyBridge.quotaJson(snapshot(c));
         if(usage==null)return null;
-        return new JSONObject().put("usage",usage).put("credits",syncCredits(c)).put("scheduler",syncScheduler(c));
+        JSONObject credits=syncCredits(c);
+        return new JSONObject().put("usage",usage).put("credits",credits==null?JSONObject.NULL:credits).put("scheduler",syncScheduler(c))
+            .put("global",UsageHistory.portableGlobal(c));
     }
     private static long millis(JSONObject obj,String key){return obj.optLong(key,0)*1000L;}
     private static long isoMs(JSONObject obj,String key){
@@ -1742,15 +1765,9 @@ final class Scheduler {
                 .putLong(KEY_SECONDARY_USED,Double.doubleToLongBits(u.optDouble("weekly",0)))
                 .putLong(KEY_SECONDARY_RESET,isoMs(u,"weekly_reset")).putLong(KEY_LAST_CHECK,isoMs(u,"checked_at"));
         }
-        if(credits!=null){
-            JSONArray a=credits.getJSONArray("available");
-            JSONObject first=a.optJSONObject(0);
-            ed.putString("sync_credits_json",credits.toString()).putInt(KEY_RESET_AVAILABLE,credits.optInt("count"));
-            ed.putString(KEY_RESET_CREDIT_ID,first==null?"":first.optString("id"))
-              .putString(KEY_RESET_TITLE,first==null?"":first.optString("title"))
-              .putString(KEY_RESET_DESCRIPTION,first==null?"":first.optString("description"))
-              .putString(KEY_RESET_EXPIRES,first==null?"":first.optString("expires_at"));
-        }
+        if(credits!=null)applyCreditState(c,credits);
+        credits=syncCredits(c); // Only the independently merged list may affect an armed ID.
+        UsageHistory.applyPortableGlobal(c,shared.optJSONObject("global"));
         if(state!=null){
             JSONObject plan=state.optJSONObject("plan");
             if(plan!=null){
@@ -1774,8 +1791,13 @@ final class Scheduler {
                 boolean armed=!state.isNull("armed_credit_id");
                 // Never replace a locally armed exact credit with a different
                 // credit. Remote empty state also cannot revoke a local choice.
-                if(armed&&!isBankedResetArmed(c))
-                    ed.putBoolean(KEY_BANKED_ARMED,true).putString(KEY_BANKED_ARMED_ID,state.getString("armed_credit_id"));
+                if(armed&&!isBankedResetArmed(c)&&credits!=null){
+                    JSONArray available=credits.getJSONArray("available");
+                    String id=state.getString("armed_credit_id");
+                    for(int i=0;i<available.length();i++)
+                        if(id.equals(available.getJSONObject(i).optString("id")))
+                            ed.putBoolean(KEY_BANKED_ARMED,true).putString(KEY_BANKED_ARMED_ID,id);
+                }
                 if(!armed&&credits!=null&&isBankedResetArmed(c)){
                     String local=p.getString(KEY_BANKED_ARMED_ID,"");
                     JSONArray available=credits.getJSONArray("available");

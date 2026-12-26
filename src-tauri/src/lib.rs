@@ -133,6 +133,40 @@ fn snapshot_engine_copy_releases_lock_and_preserves_projection(){
  assert_eq!(projected,Some(200+2*5*3600));
  assert!(state.try_lock().is_ok(),"snapshot_engine must release the scheduler lock");
 }
+/// Independently version coupon state; the native background snapshot and the
+/// encrypted relay use the identical timestamp and per-credit terminal IDs.
+fn merge_credit_state(s:&State,incoming:&api::Credits)->Result<api::Credits,String>{
+ let mut local=s.credits.lock().unwrap();
+ let merged=api::Credits::merged(local.as_ref(),incoming,chrono::Utc::now().timestamp_millis());
+ if local.as_ref()!=Some(&merged){
+  let db=s.db.lock().unwrap();
+  storage::save_cached(&db,"last_credits",&merged)?;
+  storage::record_credit_marks(&db,&merged)?;
+  *local=Some(merged.clone());
+ }
+ drop(local);
+ #[cfg(not(target_os="android"))]
+ if merged.observed_at()>0{
+  let mut armed=s.armed.lock().unwrap();
+  if armed.as_ref().is_some_and(|id|!merged.available.iter().any(|c|&c.id==id)){
+   storage::set_meta(&s.db.lock().unwrap(),"banked_armed",None)?;
+   *armed=None;
+  }
+ }
+ Ok(merged)
+}
+fn merge_global_state(s:&State,incoming:&api::Global)->Result<(),String>{
+ let stamp=incoming.last_reset_at.as_deref().map(api::stamp).unwrap_or(0);
+ if stamp<=0||stamp>chrono::Utc::now().timestamp_millis(){return Ok(())}
+ let retain=s.settings.lock().unwrap().retention_days;
+ let mut global=s.global.lock().unwrap();
+ if global.as_ref().and_then(|g|g.last_reset_at.as_deref()).map(api::stamp).unwrap_or(0)>stamp{return Ok(())}
+ let db=s.db.lock().unwrap();
+ storage::save_cached(&db,"last_global",incoming)?;
+ storage::record_public_global_resets(&db,&[stamp/1000],retain)?;
+ *global=Some(incoming.clone());
+ Ok(())
+}
 fn record(s:&State,kind:&str,message:&str){
  #[cfg(not(target_os="android"))]
  {if !device_sync::event(s,kind,message){device_sync::local_event(s,kind,message);}}
@@ -315,11 +349,12 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
   }
  }
  {
+  let retain=s.settings.lock().unwrap().retention_days;
   let db=s.db.lock().unwrap();
   #[cfg(target_os="android")]
   legacy::sync_native(&db)?;
    storage::save_cached(&db,"last_usage",&value)?;
-  let _=storage::cleanup(&db,s.settings.lock().unwrap().retention_days);
+  let _=storage::cleanup(&db,retain);
   #[cfg(not(target_os="android"))]
   device_sync::clean_provenance(&db);
  }
@@ -328,22 +363,14 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
  replan(s);
  // The actual quota is available even if ancillary metadata is slow.
  let _=s.app.emit("credits:updated",());
- let check_credits={let last=s.last_credits.lock().unwrap();force_aux||now()-*last>=1800};
+ let check_credits={let last=s.last_credits.lock().unwrap();force_aux||now()-*last>=600};
  if check_credits{
   match api::fetch_credits(&access.token,access.account_id.as_deref()).await{
    Ok(c)=>{
+    let old=s.credits.lock().unwrap().clone();
+    let merged=merge_credit_state(s,&c)?;
     #[cfg(not(target_os="android"))]
-    let selected={s.armed.lock().unwrap().clone()};
-    #[cfg(not(target_os="android"))]
-    if let Some(selected)=selected{
-     if !c.available.iter().any(|x|x.id==selected){
-      *s.armed.lock().unwrap()=None;
-      let _=storage::set_meta(&s.db.lock().unwrap(),"banked_armed",None);
-      record(s,"banked_reset","待命的 Banked Reset 已不可用，取消待命");
-     }
-    }
-    let _=storage::save_cached(&s.db.lock().unwrap(),"last_credits",&c);
-     *s.credits.lock().unwrap()=Some(c);
+    if merged.changed(old.as_ref()){let _=device_sync::queue_credits(s,access.account_id.as_deref(),&merged);}
     *s.last_credits.lock().unwrap()=now();
    }
    Err(e)=>record(s,"warning",&format!("Banked Reset 查詢失敗: {e}")),
@@ -353,6 +380,7 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
  if check_global{
   match api::global_reset().await{
    Ok((value,verified))=>{
+    let retain=s.settings.lock().unwrap().retention_days;
     // Backfill previously imported Android "unexpected_reset" events, too.
     // Do not fabricate a global reset without confirmed public evidence.
     if !verified.is_empty(){
@@ -360,9 +388,9 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
      #[cfg(target_os="android")]
      let _=legacy::sync_native(&db);
      let _=storage::reconcile_global_resets(&db,&verified);
+     let _=storage::record_public_global_resets(&db,&verified,retain);
     }
-    let _=storage::save_cached(&s.db.lock().unwrap(),"last_global",&value);
-     *s.global.lock().unwrap()=Some(value);
+    let _=merge_global_state(s,&value);
     *s.last_global.lock().unwrap()=now();
    }
    Err(_)=>{*s.last_global.lock().unwrap()=now();}
@@ -535,6 +563,10 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
  };
  device_sync::finish(s,access.account_id.as_deref(),action.as_ref(),if windows>0{"confirmed"}else{"uncertain"}).await?;
  if windows<=0{return Err("OpenAI 未確認重置任何用量視窗；請重新整理官方 Usage 確認 Banked Reset 仍在，避免重複嘗試".into())}
+ let prior=s.credits.lock().unwrap().clone().unwrap_or(c.clone());
+ let terminal=prior.confirmed_used(credit,&chrono::Utc::now().to_rfc3339(),"desktop");
+ let merged=merge_credit_state(s,&terminal)?;
+ let _=device_sync::queue_credits(s,access.account_id.as_deref(),&merged);
  *s.armed.lock().unwrap()=None;
  {
   let db=s.db.lock().unwrap();
@@ -547,6 +579,13 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
  record(s,"banked_reset",&format!("Banked Reset 已使用 · 重置 {windows} 個視窗"));
  notify(s,"Codex Banked Reset 完成",&format!("已重置 {windows} 個用量視窗")).await;
  replan(s);Ok(())
+}
+#[tauri::command]fn open_global_reset_source()->Result<(),String>{
+ const SOURCE:&str="https://codex-reset.com/";
+ #[cfg(target_os="android")]
+ return android_bridge::open_url(SOURCE);
+ #[cfg(not(target_os="android"))]
+ return webbrowser::open(SOURCE).map_err(|e|e.to_string());
 }
 #[tauri::command]fn get_snapshot(s:tauri::State<'_,Arc<State>>)->Snapshot{snapshot(&s)}
 #[tauri::command]fn save_settings(s:tauri::State<'_,Arc<State>>,settings:schedule::Settings)->Result<Snapshot,String>{
@@ -593,12 +632,23 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
    oauth::save_session(&session)?;
    if previous!=oauth::local_account_id().ok(){
     *s.usage.lock().unwrap()=None;*s.credits.lock().unwrap()=None;*s.armed.lock().unwrap()=None;
+    *s.last_credits.lock().unwrap()=0;
     *s.engine.lock().unwrap()=engine::Engine::default();
     let db=s.db.lock().unwrap();
     for key in ["last_usage","last_credits","banked_armed","five_trigger_verified_reset_v2","five_pending_verification_v1","chain_remaining_v1","chain_reset_v1","chain_retry_at_v1","missed_anchor_recovery_v1","missed_anchor_recovery_done","day_resume_done_v1"]{let _=storage::set_meta(&db,key,None);}
    }
   }
-  #[cfg(target_os="android")] oauth::save_session(&session)?;}
+  #[cfg(target_os="android")]
+  {
+   let previous=oauth::local_account_id().ok();
+   oauth::save_session(&session)?;
+   if previous!=oauth::local_account_id().ok(){
+    *s.usage.lock().unwrap()=None;*s.credits.lock().unwrap()=None;
+    *s.last_credits.lock().unwrap()=0;
+    let db=s.db.lock().unwrap();
+    for key in ["last_usage","last_credits"]{let _=storage::set_meta(&db,key,None);}
+   }
+  }}
  *s.error.lock().unwrap()=None;
  record(&s,"login","ChatGPT 登入成功");
  let _=app.emit("credits:updated",());Ok(snapshot(&s))
@@ -611,6 +661,8 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
  #[cfg(target_os="android")]
  android_bridge::clear_auth()?;
  *s.usage.lock().unwrap()=None;*s.credits.lock().unwrap()=None;
+ *s.last_credits.lock().unwrap()=0;
+ {let db=s.db.lock().unwrap();for key in ["last_usage","last_credits"]{storage::set_meta(&db,key,None)?;}}
  *s.armed.lock().unwrap()=None;
  storage::set_meta(&s.db.lock().unwrap(),"five_trigger_reset",None)?;
  storage::set_meta(&s.db.lock().unwrap(),"five_trigger_verified_reset_v2",None)?;
@@ -719,11 +771,29 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
  Ok("已送出測試通知".into())
 }
 #[tauri::command]fn get_local_state(s:tauri::State<'_,Arc<State>>)->Result<LocalState,String>{
+ #[cfg(not(target_os="android"))]
+ if token().is_ok(){
+  let old=s.credits.lock().unwrap().clone();
+  if let Some(ref credit)=old{
+   if let Ok(merged)=merge_credit_state(&s,credit){
+    if merged.changed(old.as_ref()){
+     let account=oauth::local_account_id().ok();
+     let _=device_sync::queue_credits(&s,account.as_deref(),&merged);
+    }
+   }
+  }
+ }
  // Restore the most recent native background observation without making
  // a network request. Never replace newer foreground data or import after sign-out.
  #[cfg(target_os="android")]
  if token().is_ok(){
   if let Ok(platform)=android_bridge::platform_status(){
+   if let Ok(credits)=serde_json::from_value::<api::Credits>(platform["credits"].clone()){
+    let _=merge_credit_state(s,&credits);
+   }
+   if let Ok(global)=serde_json::from_value::<api::Global>(platform["global"].clone()){
+    let _=merge_global_state(s,&global);
+   }
    if let Some(plan)=platform["sync_plan"].as_object(){
     let local_settings=s.settings.lock().unwrap().clone();
     if let Ok(mut settings)=serde_json::to_value(local_settings){
@@ -970,6 +1040,10 @@ async fn sync_now_inner(s:&State)->Result<serde_json::Value,String>{
   }
   let status=tokio::task::spawn_blocking(android_bridge::sync_now).await.map_err(|_|"同步工作失敗")??;
   legacy::sync_native(&s.db.lock().unwrap())?;
+  if let Ok(platform)=android_bridge::platform_status(){
+   if let Ok(credits)=serde_json::from_value::<api::Credits>(platform["credits"].clone()){let _=merge_credit_state(s,&credits);}
+   if let Ok(global)=serde_json::from_value::<api::Global>(platform["global"].clone()){let _=merge_global_state(s,&global);}
+  }
   Ok(status)
  }
 }
@@ -1176,7 +1250,7 @@ pub fn run(){
    let _=(window,event);
  })
  .invoke_handler(tauri::generate_handler![
-  get_snapshot,save_settings,login_with_chatgpt,sign_out,refresh,manual_trigger,
+  get_snapshot,open_global_reset_source,save_settings,login_with_chatgpt,sign_out,refresh,manual_trigger,
   banked_reset,toggle_banked_armed,ntfy_test,native_notify_test,get_local_state,
   android_platform_status,android_open_system_settings,sync_status,sync_now,sync_configure,sync_disable
  ])

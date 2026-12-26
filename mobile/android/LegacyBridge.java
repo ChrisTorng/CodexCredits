@@ -148,21 +148,14 @@ public final class LegacyBridge {
     @Keep
     public static String nativeCredits(Context c){
         try {
-            if(DeviceSync.follower(c)){
-                JSONObject cached=Scheduler.syncCredits(c);
-                if(cached!=null)return cached.toString();
+            JSONObject cached=Scheduler.syncCredits(c);
+            if(!DeviceSync.follower(c)||CreditSyncState.observed(cached)<=0){
+                Scheduler.refreshResetCredits(c,new CodexClient(c),true);
+                cached=Scheduler.syncCredits(c);
+                DeviceSync.afterSample(c);
             }
-            CodexClient.ResetCredits credits=new CodexClient(c).getResetCredits();
-            JSONArray available=new JSONArray();
-            for(CodexClient.ResetCredit credit:credits.available){
-                available.put(new JSONObject()
-                    .put("id",credit.id)
-                    .put("title",credit.title==null?"":credit.title)
-                    .put("description",credit.description==null?"":credit.description)
-                    .put("expires_at",credit.expiresAt==null?"":credit.expiresAt));
-            }
-            return new JSONObject().put("count",credits.availableCount)
-                .put("available",available).toString();
+            if(cached==null)throw new IllegalStateException("尚無 Banked Reset 官方觀測");
+            return cached.toString();
         }catch(Exception e){
             try{return new JSONObject().put("error",authFailure(e)).toString();}
             catch(Exception ignored){return "{}";}
@@ -312,6 +305,8 @@ public final class LegacyBridge {
                 .put("sampling_job_pending",Scheduler.samplingJobPending(c))
                 .put("backup_job_pending",Scheduler.backupJobPending(c))
                 .put("usage",new CodexClient(c).signedIn()?quotaJson(Scheduler.snapshot(c)):JSONObject.NULL)
+                .put("credits",new CodexClient(c).signedIn()?Scheduler.syncCredits(c):JSONObject.NULL)
+                .put("global",UsageHistory.portableGlobal(c))
                 .put("sync_plan",DeviceSync.enabled(c)?Scheduler.syncScheduler(c).optJSONObject("plan"):JSONObject.NULL)
                 .put("battery_exempt",exempt)
                 .put("next_alarm_ms",Scheduler.next(c))

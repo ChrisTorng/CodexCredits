@@ -134,6 +134,7 @@ final class DeviceSync {
         JSONObject config=cfg(c);
         try{
             String previous=new SecureStore(c).get("account_id");
+            if(!java.util.Objects.equals(previous,newAccount))Scheduler.clearCreditState(c);
             if(previous!=null&&!previous.isEmpty())bindHistoryScope(c,previous);
             if(newAccount!=null&&!newAccount.isEmpty())bindHistoryScope(c,newAccount);
         }catch(Exception e){error(c,e);}
@@ -303,6 +304,19 @@ final class DeviceSync {
         }
         local.sort(Comparator.comparingLong(o->o.optLong("at")));
         JSONArray records=new JSONArray();Set<String> newSent=new HashSet<>(sent);
+        JSONObject creditRecord=CreditSyncState.record(Scheduler.syncCredits(c));
+        String creditFingerprint="";
+        boolean sentCredits=false;
+        if(creditRecord!=null){
+            JSONObject logical=new JSONObject(creditRecord.getJSONObject("credits").toString());
+            logical.remove("checked_at");
+            creditFingerprint=hex(digest(logical.toString()));
+            if(!creditFingerprint.equals(p.getString("credit_state_sent",""))){
+                String id=identity(config,recordIdentity(creditRecord));
+                records.put(new JSONObject().put("id",id).put("cipher",encrypt(config,creditRecord)));
+                sentCredits=true;
+            }
+        }
         long newest=watermark;
         int remaining=0;
         for(int i=0;i<local.size();i++){
@@ -328,8 +342,13 @@ final class DeviceSync {
             JSONObject row=inbound.getJSONObject(i);
             JSONObject data=decrypt(config,row.getString("cipher"));
             if(!identity(config,recordIdentity(data)).equals(row.getString("id")))throw new IllegalStateException("同步資料驗證失敗");
-            imports.add(data);
-            if(data.optLong("at")==newest)newSent.add(row.getString("id"));
+            if(CreditSyncState.RECORD.equals(data.optString("eventType"))){
+                JSONObject credits=data.optJSONObject("credits");
+                if(credits!=null)Scheduler.applyCreditState(c,credits);
+            }else{
+                imports.add(data);
+                if(data.optLong("at")==newest)newSent.add(row.getString("id"));
+            }
         }
         if(!imports.isEmpty())UsageHistory.mergeSync(c,imports);
         JSONObject leader=result.optJSONObject("leader"),snapshot=result.optJSONObject("snapshot");
@@ -351,6 +370,7 @@ final class DeviceSync {
             .putLong("leader_expires_at",expires).putLong("leader_local_until",now+Math.max(0,expires-serverTime)*1000L)
             .putLong("epoch",leader==null?0:leader.optLong("epoch"))
             .putLong("snapshot_version",version).putLong("updated",now).putString("error","");
+        if(sentCredits)edit.putString("credit_state_sent",creditFingerprint);
         if(action==null)edit.remove("action");else edit.putString("action",action.toString());
         if(!edit.commit())throw new IllegalStateException("同步狀態儲存失敗");
         return new Page(isLeader,uploadMore||downloadMore,records.length(),inbound.length());

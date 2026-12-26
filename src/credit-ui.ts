@@ -92,3 +92,62 @@ export function historyFallbackTicks(start:number,end:number):number[]{
  }
  return out;
 }
+
+/** The user's measured ratio, not a documented OpenAI entitlement. */
+export const EMPIRICAL_FIVE_HOUR_WEEKLY_COST=15.6;
+export function weeklyBudgetGuides():number[]{
+ return Array.from({length:Math.floor(100/EMPIRICAL_FIVE_HOUR_WEEKLY_COST)},(_,i)=>
+  Number(((i+1)*EMPIRICAL_FIVE_HOUR_WEEKLY_COST).toFixed(1)));
+}
+/** Compare the latest measured remaining quota with the schedule's linear
+ * remaining target at that same observation time, never extrapolating idle 5h. */
+export function quotaDeviation(used:number|null|undefined,checkedAt:string|null|undefined,reset:string|null|undefined,span:number,valid:boolean):number|null{
+ const remaining=quotaRemaining(used),at=Date.parse(checkedAt??""),end=Date.parse(reset??"");
+ if(!valid||remaining===null||!Number.isFinite(at)||!Number.isFinite(end)||span<=0||at<end-span||at>end)return null;
+ return remaining-100*(end-at)/span;
+}
+export function deviationLabel(delta:number|null):string{
+ if(delta===null)return "";
+ const rounded=Math.round(Math.abs(delta)*10)/10;
+ return rounded===0?"符合理想":`比理想${delta>0?"多":"少"} ${rounded.toFixed(1)} 百分點`;
+}
+export type TimelineEvent={at:string;kind:string;detail:string};
+export type ResetMarker={at:number;label:string;kind:"used"|"possible"|"expiry"|"global"};
+/** Show confirmed use/expiry, not reminders or arming. Never infer usage from
+ * an expired timestamp or a failed/cancelled attempt. The current credit list
+ * only supplies future expiries, so a consumed credit's old expiry disappears. */
+export function resetHistoryEvents(events:readonly TimelineEvent[],globalLast:string|null|undefined,now:number):TimelineEvent[]{
+ const last=Date.parse(globalLast??"");
+ const canonical=events.filter(e=>e.kind==="global_reset"&&e.detail.includes("公開紀錄時間")&&Date.parse(e.at)<=now);
+ if(Number.isFinite(last)&&last<=now&&!canonical.some(e=>Date.parse(e.at)===last))
+  canonical.push({at:new Date(last).toISOString(),kind:"global_reset",detail:"Global Reset（公開紀錄時間 · codex-reset.com）"});
+ const canonicalTimes=canonical.map(e=>Date.parse(e.at));
+ const rows=events.filter(e=>e.kind!=="global_reset"||(!e.detail.includes("公開紀錄時間")&&!canonicalTimes.some(t=>Math.abs(Date.parse(e.at)-t)<=3*HOUR)));
+ const seen=new Set<number>();
+ for(const e of canonical){
+  const t=Date.parse(e.at);
+  if(!seen.has(t)){rows.push(e);seen.add(t);}
+ }
+ return rows;
+}
+export function resetMarkers(events:readonly TimelineEvent[],credits:readonly CreditExpiry[],globalLast:string|null|undefined,start:number,end:number,now:number):ResetMarker[]{
+ const marks:ResetMarker[]=[];
+ const canonicalUses=events.filter(e=>e.kind==="banked_reset"&&e.detail.includes("已使用（OpenAI 確認")).map(e=>Date.parse(e.at));
+ const add=(at:number,label:string,kind:ResetMarker["kind"])=>{
+  if(Number.isFinite(at)&&at>=start&&at<=end&&!marks.some(m=>m.kind===kind&&m.at===at))marks.push({at,label,kind});
+ };
+ for(const e of resetHistoryEvents(events,globalLast,now)){
+  const at=Date.parse(e.at);
+  if(at>now)continue;
+  if(e.kind==="banked_expired")add(at,"券已到期","expiry");
+  if(e.kind==="banked_reset"){
+   if(/推測|疑似|未確認/.test(e.detail)&&/使用|重置/.test(e.detail))add(at,"疑似用券","possible");
+   else if(!/取消|待命|未使用|失敗|不可用|未套用|尚未/.test(e.detail)&&/使用|重置/.test(e.detail)){
+    if(e.detail.includes("已使用（OpenAI 確認")||!canonicalUses.some(t=>Math.abs(t-at)<=120000))add(at,"已用券","used");
+   }
+  }
+  if(e.kind==="global_reset")add(at,e.detail.includes("公開紀錄時間")?"Global Reset":"Global Reset (觀測)","global");
+ }
+ for(const credit of activeCreditsByExpiry(credits,now))add(Date.parse(credit.expires_at),"券到期","expiry");
+ return marks.sort((a,b)=>a.at-b.at);
+}

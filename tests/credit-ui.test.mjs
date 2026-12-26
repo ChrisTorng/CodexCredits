@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,chartTooltipPosition,quotaInteriorTicks,bankedCountdown,bankedWarningStage,bankedResetEligibility,bankedQuotaLabel,timelineTicks,historyFallbackTicks,DAY,HOUR} from "../src/credit-ui.ts";
+import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,chartTooltipPosition,quotaInteriorTicks,bankedCountdown,bankedWarningStage,bankedResetEligibility,bankedQuotaLabel,timelineTicks,historyFallbackTicks,DAY,HOUR,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents} from "../src/credit-ui.ts";
 const now=Date.parse("2026-10-30T12:00:00Z"),future=(ms)=>new Date(now+ms).toISOString();
 test("nearest unexpired credit uses expiry, not API array order",()=>{
  assert.equal(nearestCredit([{id:"late",expires_at:future(12*DAY)},{id:"old",expires_at:future(-DAY)},{id:"soon",expires_at:future(2*DAY)}],now)?.id,"soon");
@@ -62,4 +62,40 @@ test("manual banked redemption follows the official strict below-80% rule",()=>{
  assert.equal(quota(Number.NaN,null).eligible,false);
  assert.equal(bankedQuotaLabel(98),"98%");
  assert.equal(bankedQuotaLabel(null),"尚無資料");
+});
+
+test("weekly budget grid counts estimated full windows from zero; deviation compares the actual sample time",()=>{
+ assert.deepEqual(weeklyBudgetGuides(),[15.6,31.2,46.8,62.4,78,93.6]);
+ const end=future(2.5*HOUR);
+ assert.equal(quotaDeviation(30,future(0),end,5*HOUR,true),20);
+ assert.equal(quotaDeviation(80,future(0),end,5*HOUR,true),-30);
+ assert.equal(quotaDeviation(30,future(0),end,5*HOUR,false),null);
+ assert.equal(quotaDeviation(20,future(-4*HOUR),end,5*HOUR,true),null);
+ assert.equal(deviationLabel(20),"比理想多 20.0 百分點");
+ assert.equal(deviationLabel(-30),"比理想少 30.0 百分點");
+});
+test("reset markers are consumption/expiration/history facts, not armed/reminder placeholders",()=>{
+ const event=(diff,kind,detail)=>({at:future(diff),kind,detail});
+ const events=[
+  event(-2*HOUR,"global_reset","Global Reset（公開紀錄時間 · codex-reset.com）"),
+  event(-1.8*HOUR,"global_reset","Global Reset（公開紀錄確認）"),
+  event(-HOUR,"banked_reset","Banked Reset 用盡後自動使用一次 · 已待命"),
+  event(-30*60000,"banked_reset","待命的 Banked Reset 已不可用，取消待命"),
+  event(-20*60000,"banked_reset","Banked Reset 手動使用 · 重置 2 個視窗"),
+  event(-15*60000,"banked_expired","Banked Reset 已到期"),
+  event(2*HOUR,"banked_reminder","到期提醒")
+ ];
+ const used=resetMarkers(events,[],future(-2*HOUR),now-3*HOUR,now+3*HOUR,now);
+ assert.deepEqual(used.map(m=>[m.kind,m.at]),[["global",now-2*HOUR],["used",now-20*60000],["expiry",now-15*60000]]);
+ const withValid=resetMarkers(events,[{id:"active",expires_at:future(HOUR)},{id:"expired",expires_at:future(-HOUR)}],future(-2*HOUR),now-3*HOUR,now+3*HOUR,now);
+ assert.equal(withValid.at(-1).at,now+HOUR);
+ assert.equal(withValid.at(-1).label,"券到期");
+ assert.equal(resetHistoryEvents(events,future(-2*HOUR),now).filter(e=>e.kind==="global_reset").length,1);
+});
+
+test("canonical bank use markers supersede nearby detailed legacy messages, not distinct uses",()=>{
+ const at=now-HOUR,canonical=(t)=>({at:new Date(t).toISOString(),kind:"banked_reset",detail:"Banked Reset 已使用（OpenAI 確認 · desktop）"});
+ const detail={at:new Date(at+1000).toISOString(),kind:"banked_reset",detail:"Banked Reset 已使用 · 重置 2 個視窗"};
+ const marks=resetMarkers([canonical(at),detail,canonical(at+60000)],[],null,now-2*HOUR,now,now);
+ assert.deepEqual(marks.filter(m=>m.kind==="used").map(m=>m.at),[at,at+60000]);
 });

@@ -114,6 +114,29 @@ fn ms(s:&str)->Option<i64>{chrono::DateTime::parse_from_rfc3339(s).ok().map(|t|t
 fn sec(s:&str)->Option<i64>{ms(s).map(|v|v/1000)}
 fn iso(v:Option<i64>)->Option<String>{v.and_then(|x|chrono::DateTime::from_timestamp(x,0)).map(|x|x.to_rfc3339())}
 fn event_record(at:i64,kind:&str,label:&str)->Value{json!({"type":"event","at":at,"eventType":kind,"label":label,"source":"desktop"})}
+const CREDIT_RECORD:&str="banked_credit_state";
+fn credit_record(credits:&api::Credits)->Value{
+ // Keep encrypted history records bounded. Description/title are display
+ // metadata, not credit identity; the leader's snapshot retains full details.
+ let mut compact=credits.clone();
+ for c in &mut compact.available{c.description.clear();}
+ let at=credits.observed_at().max(credits.retired.iter().map(|r|api::stamp(&r.at)).max().unwrap_or(0));
+ let mut r=event_record(at,CREDIT_RECORD,"Banked Reset 狀態更新");
+ r["credits"]=json!(compact);r
+}
+pub fn queue_credits(s:&State,account:Option<&str>,credits:&api::Credits)->Result<(),String>{
+ if !enabled(s){return Ok(())}
+ let (c,key)=session(s,account)?;
+ let r=credit_record(credits);
+ if r["at"].as_i64().unwrap_or(0)<=0{return Ok(())}
+ // Relay has a 4 KiB encoded-record cap. Huge lists remain available through
+ // the bounded existing leader snapshot; a single large list must not stall history.
+ if serde_json::to_vec(&r).map_err(|_|"同步格式錯誤")?.len()>2950{return Ok(())}
+ let db=s.db.lock().unwrap();setup_db(&db)?;
+ let tx=db.unchecked_transaction().map_err(|_|"同步交易失敗")?;
+ queue(&tx,&c.room,&key,&r)?;
+ tx.commit().map_err(|_|"同步交易失敗".into())
+}
 fn sample_record(at:i64,five:Option<f64>,weekly:Option<f64>,freset:Option<i64>,wreset:Option<i64>,confirmed:bool,banked:Option<i64>)->Value{
     json!({"type":"sample","at":at,"primaryUsed":five,"weeklyUsed":weekly,"primaryConfirmed":confirmed,"primaryReset":freset,"weeklyReset":wreset,"bankedCount":banked})
 }
@@ -217,7 +240,7 @@ fn history(db:&Connection,c:&Config,k:&Keys,include_unscoped:bool)->Result<(),St
       for row in rows{
        let (rowid,at,kind,label)=row.map_err(|_|"歷程讀取失敗")?;
        let Some(at)=ms(&at)else{continue};
-       if matches!(kind.as_str(),"scheduler"|"trigger"|"trigger_no_change"|"trigger_pending"|"banked_reset"|"banked_reminder"|"global_reset"|"unexpected_reset"){
+       if matches!(kind.as_str(),"scheduler"|"trigger"|"trigger_no_change"|"trigger_pending"|"banked_reset"|"banked_reminder"|"banked_expired"|"global_reset"|"unexpected_reset"){
         queue(&tx,&c.room,k,&event_record(at,&kind,&label))?;
         tx.execute("INSERT OR IGNORE INTO sync_provenance(kind,rowid_value,room,imported) VALUES('event',?1,?2,0)",params![rowid,c.room]).map_err(|_|"同步索引失敗")?;
        }
@@ -301,7 +324,7 @@ fn portable(s:&State)->Value{
     let e=s.engine.lock().unwrap();
     json!({"usage":usage,"credits":credits,"scheduler":{"chain_count":e.chain_remaining,"chain_reset":e.chain_reset,"chain_retry_at":e.chain_retry_at,
       "pending":e.pending,"recovery":e.recovery,"recovery_done_anchor":e.recovery_done_anchor,"resume_done_date":e.resume_done_date,"resume_retry_at":e.resume_retry_at,
-      "plan":{"mode":settings.mode,"missed_anchor_policy":settings.missed_anchor_policy,"rules":settings.rules,"overrides":settings.overrides},"armed_credit_id":armed}})
+      "plan":{"mode":settings.mode,"missed_anchor_policy":settings.missed_anchor_policy,"rules":settings.rules,"overrides":settings.overrides},"armed_credit_id":armed},"global":s.global.lock().unwrap().clone()})
 }
 fn apply_snapshot(s:&State,v:&Value,takeover:bool)->Result<(),String>{
     if let Ok(usage)=serde_json::from_value::<api::Usage>(v["usage"].clone()){
@@ -309,8 +332,14 @@ fn apply_snapshot(s:&State,v:&Value,takeover:bool)->Result<(),String>{
       if old.as_ref().and_then(|u|ms(&u.checked_at)).unwrap_or(0)<ms(&usage.checked_at).unwrap_or(0){
         *s.usage.lock().unwrap()=Some(usage.clone());
         storage::save_cached(&s.db.lock().unwrap(),"last_usage",&usage)?;
-        if let Ok(credit)=serde_json::from_value::<api::Credits>(v["credits"].clone()){*s.credits.lock().unwrap()=Some(credit.clone());storage::save_cached(&s.db.lock().unwrap(),"last_credits",&credit)?;}
+
       }
+    }
+    if let Ok(credit)=serde_json::from_value::<api::Credits>(v["credits"].clone()){
+      super::merge_credit_state(s,&credit)?;
+    }
+    if let Ok(global)=serde_json::from_value::<api::Global>(v["global"].clone()){
+      super::merge_global_state(s,&global)?;
     }
     if takeover && v["scheduler"].is_object(){
       let p=&v["scheduler"];
@@ -320,7 +349,8 @@ fn apply_snapshot(s:&State,v:&Value,takeover:bool)->Result<(),String>{
         if let Ok(settings)=serde_json::from_value::<crate::schedule::Settings>(settings){if settings.valid(){storage::save_settings(&s.db.lock().unwrap(),&settings)?;*s.settings.lock().unwrap()=settings;}}
       }
       if let Some(armed)=p.get("armed_credit_id"){
-       let id=armed.as_str().map(str::to_owned);storage::set_meta(&s.db.lock().unwrap(),"banked_armed",id.as_deref())?;*s.armed.lock().unwrap()=id;
+       let id=armed.as_str().filter(|id|s.credits.lock().unwrap().as_ref().is_some_and(|c|c.available.iter().any(|a|a.id==*id))).map(str::to_owned);
+       storage::set_meta(&s.db.lock().unwrap(),"banked_armed",id.as_deref())?;*s.armed.lock().unwrap()=id;
       }
       let mut e=s.engine.lock().unwrap();
       e.chain_remaining=p["chain_count"].as_u64().unwrap_or(0).min(6) as u8;
@@ -343,6 +373,17 @@ fn apply_records(db:&Connection,c:&Config,k:&Keys,records:&[Value],cursor:i64,ou
       if k.id(&identity(&record)?)!=id{return Err("同步紀錄驗證失敗".into())}
       if tx.execute("INSERT OR IGNORE INTO sync_seen(room,id) VALUES(?1,?2)",params![c.room,id]).map_err(|_|"同步紀錄索引失敗")?==0{continue}
       let at=chrono::DateTime::from_timestamp_millis(record["at"].as_i64().ok_or("同步紀錄時間錯誤")?).ok_or("同步紀錄時間錯誤")?.to_rfc3339();
+      if record["eventType"]==CREDIT_RECORD{
+        if let Ok(credit)=serde_json::from_value::<api::Credits>(record["credits"].clone()){
+          let old=storage::get_cached::<api::Credits>(&tx,"last_credits");
+          let merged=api::Credits::merged(old.as_ref(),&credit,chrono::Utc::now().timestamp_millis());
+          storage::save_cached(&tx,"last_credits",&merged)?;
+          storage::record_credit_marks(&tx,&merged)?;
+        }
+        // This carrier is not a user-visible event. Old clients can safely
+        // interpret it as a generic encrypted history event instead.
+        imported+=1;continue
+      }
       if record["type"]=="sample"{
         tx.execute("INSERT INTO samples(at,five_hour,weekly,five_reset,weekly_reset,primary_confirmed) VALUES(?1,?2,?3,?4,?5,?6)",params![at,record["primaryUsed"].as_f64(),record["weeklyUsed"].as_f64(),iso(record["primaryReset"].as_i64()),iso(record["weeklyReset"].as_i64()),record["primaryConfirmed"].as_bool()]).map_err(|_|"同步採樣寫入失敗")?;
       }else{
@@ -394,6 +435,8 @@ async fn exchange_page(s:&State,c:&Config,k:&Keys,client:&reqwest::Client,progre
       let imported=apply_records(&db,c,k,reply["records"].as_array().ok_or("同步紀錄格式錯誤")?,cursor,&outgoing)?;
       (imported,outbox_count(&db,c)?)
     };
+    let observed={storage::get_cached::<api::Credits>(&s.db.lock().unwrap(),"last_credits")};
+    if let Some(credits)=observed{super::merge_credit_state(s,&credits)?;}
     progress.uploaded+=outgoing.len();
     progress.downloaded+=imported;
     let more=reply["more"].as_bool().ok_or("同步分頁格式錯誤")?||backlog>0;
@@ -402,7 +445,7 @@ async fn exchange_page(s:&State,c:&Config,k:&Keys,client:&reqwest::Client,progre
       let v=k.open(reply["snapshot"]["cipher"].as_str().ok_or("同步狀態格式錯誤")?)?;
       apply_snapshot(s,&v,takeover||!leader)?;
     }
-    let snapshot_retry=leader&&fresh_sample&&portable["usage"].is_object()&&(takeover||(sent_snapshot&&reply["snapshot_accepted"]==false));
+    let snapshot_retry=leader&&fresh_sample&&portable["usage"].is_object()&&(takeover||(sent_snapshot&&reply["snapshot_accepted"]==false)||portable!=self::portable(s));
     {
       let mut r=s.sync.lock().unwrap();r.room=Some(c.room.clone());r.epoch=if leader{epoch_new}else{None};r.snapshot_version=version_new;
       r.last_snapshot=if takeover||reply["snapshot_accepted"]==false{None}else{Some(portable)};
@@ -521,6 +564,28 @@ async fn verify_pending(s:&State,c:&Config,k:&Keys,action:&Value)->Result<(),Str
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn credit_record_merges_even_without_quota_and_is_hidden_from_events(){
+        let db=Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE samples(id INTEGER PRIMARY KEY,at TEXT,five_hour REAL,weekly REAL,five_reset TEXT,weekly_reset TEXT,primary_confirmed INTEGER);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
+        setup_db(&db).unwrap();
+        let k=Keys::derive("one",&"ab".repeat(32));
+        let other=Keys::derive("two",&"ab".repeat(32));
+        let c=Config{endpoint:"https://example.com".into(),room:k.room.clone(),device:"desktop1".into(),account_tag:account_tag("one")};
+        let stamp=chrono::Utc::now();
+        let credit=api::Credit{id:"exact".into(),expires_at:(stamp+chrono::Duration::days(1)).to_rfc3339(),..Default::default()};
+        let initial=api::Credits{count:1,available:vec![credit.clone()],checked_at:Some((stamp-chrono::Duration::minutes(1)).to_rfc3339()),..Default::default()};
+        storage::save_cached(&db,"last_credits",&initial).unwrap();
+        let consumed=initial.confirmed_used(&credit,&stamp.to_rfc3339(),"android");
+        let row=credit_record(&consumed);
+        let id=k.id(&identity(&row).unwrap());let cipher=k.seal(&row).unwrap();
+        assert!(other.open(&cipher).is_err());
+        let e=json!({"seq":1,"id":id,"cipher":cipher});
+        apply_records(&db,&c,&k,&[e.clone()],1,&[]).unwrap();
+        apply_records(&db,&c,&k,&[e],1,&[]).unwrap();
+        let cached=storage::get_cached::<api::Credits>(&db,"last_credits").unwrap();
+        assert_eq!(cached.count,0);
+        let events=storage::events(&db).unwrap();assert_eq!(events.len(),1);assert_eq!(events[0]["kind"],"banked_reset");
+    }
     #[test]fn encrypted_payload_roundtrip_and_account_separation(){
         let k=Keys::derive("account",&"AB".repeat(32));let other=Keys::derive("other",&"ab".repeat(32));
         let r=event_record(1000,"trigger","confirmed");let cipher=k.seal(&r).unwrap();

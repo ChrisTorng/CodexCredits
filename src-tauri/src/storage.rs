@@ -122,6 +122,42 @@ pub fn reconcile_global_resets(db:&Connection,verified:&[i64])->Result<usize,Str
  }
  Ok(ids.len())
 }
+/// Materialize precise public timeline markers, independent of delayed quota polls.
+pub fn record_public_global_resets(db:&Connection,verified:&[i64],retention_days:i64)->Result<(),String>{
+ let min=Utc::now().timestamp()-retention_days.clamp(1,3650)*86400;
+ let max=Utc::now().timestamp();
+ for reset in verified.iter().filter(|t|**t>=min&&**t<=max){
+  let Some(at)=chrono::DateTime::from_timestamp(*reset,0).map(|v|v.to_rfc3339())else{continue};
+  db.execute("INSERT INTO events(at,kind,detail) SELECT ?1,'global_reset',?2 WHERE NOT EXISTS(SELECT 1 FROM events WHERE julianday(at)=julianday(?1) AND kind='global_reset' AND detail=?2)",
+   params![at,"Global Reset（公開紀錄時間 · codex-reset.com）"]).map_err(|e|e.to_string())?;
+ }
+ Ok(())
+}
+/// Keep one materialized marker per known credit. Confirmed consumption wins
+/// over a previously inferred deadline if a disconnected peer later reports it.
+pub fn record_credit_marks(db:&Connection,credits:&crate::api::Credits)->Result<(),String>{
+ for r in &credits.retired{
+  use sha2::{Digest,Sha256};
+  let hash=Sha256::digest(r.id.as_bytes());
+  let key=format!("banked_credit_marker_v1:{}",hash.iter().map(|b|format!("{b:02x}")).collect::<String>());
+  let kind=if r.kind=="used"{"banked_reset"}else{"banked_expired"};
+  let next=serde_json::json!({"at":r.at,"kind":kind});
+  let old=get_cached::<serde_json::Value>(db,&key);
+  if old.as_ref().is_some_and(|v|v["at"]==next["at"]&&v["kind"]==next["kind"]){continue}
+  if let Some((id,at))=old.as_ref().and_then(|v|Some((v["row"].as_i64()?,v["at"].as_str()?))){
+   // Only our own previous inferred marker may be superseded; SQLite can reuse
+   // row IDs after retention pruning, so verify the original timestamp too.
+   db.execute("DELETE FROM events WHERE id=?1 AND at=?2 AND kind='banked_expired' AND detail LIKE 'Banked Reset 到期（最後觀測%'",
+      params![id,at]).map_err(|e|e.to_string())?;
+  }
+  let label=if r.kind=="used"{format!("Banked Reset 已使用（OpenAI 確認 · {}）",r.source)}
+      else{"Banked Reset 到期（最後觀測可用；未確認是否另處使用）".into()};
+  db.execute("INSERT INTO events(at,kind,detail) VALUES(?1,?2,?3)",params![r.at,kind,label]).map_err(|e|e.to_string())?;
+  let mut marker=next;marker["row"]=serde_json::json!(db.last_insert_rowid());
+  save_cached(db,&key,&marker)?;
+ }
+ Ok(())
+}
 pub fn events(db:&Connection)->Result<Vec<serde_json::Value>,String>{
  let mut stmt=db.prepare("SELECT at,kind,detail FROM events ORDER BY julianday(at) DESC,id DESC").map_err(|e|e.to_string())?;
  let rows=stmt.query_map([],|r|Ok(serde_json::json!({"at":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"detail":r.get::<_,String>(2)?})))
@@ -219,6 +255,29 @@ pub fn events(db:&Connection)->Result<Vec<serde_json::Value>,String>{
   event(&db,"test","測試").unwrap();assert_eq!(events(&db).unwrap().len(),1);
   set_meta(&db,"banked_armed",Some("credit-test")).unwrap();assert_eq!(get_meta(&db,"banked_armed"),Some("credit-test".into()));
   set_meta(&db,"banked_armed",None).unwrap();assert_eq!(get_meta(&db,"banked_armed"),None);
+ }
+ #[test]fn precise_global_marker_is_idempotent_and_not_poll_time(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
+  let t=Utc::now().timestamp()-61;
+  record_public_global_resets(&db,&[t,t],8).unwrap();
+  record_public_global_resets(&db,&[t],8).unwrap();
+  let rows=events(&db).unwrap();
+  assert_eq!(rows.len(),1);
+  assert_eq!(crate::api::stamp(rows[0]["at"].as_str().unwrap()),t*1000);
+  assert!(rows[0]["detail"].as_str().unwrap().contains("公開紀錄時間"));
+ }
+ #[test]fn inferred_expiry_is_replaced_by_exact_confirmed_use(){
+  let db=Connection::open_in_memory().unwrap();
+  db.execute_batch("CREATE TABLE kv(key TEXT PRIMARY KEY,value TEXT);CREATE TABLE events(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT);").unwrap();
+  let now=Utc::now();let expiry=now.to_rfc3339();
+  let mut state=crate::api::Credits{retired:vec![crate::api::RetiredCredit{id:"x".into(),expires_at:expiry.clone(),at:expiry,kind:"expired".into(),source:"deadline".into()}],..Default::default()};
+  record_credit_marks(&db,&state).unwrap();record_credit_marks(&db,&state).unwrap();
+  assert_eq!(events(&db).unwrap().len(),1);
+  state.retired[0].kind="used".into();state.retired[0].source="desktop".into();
+  state.retired[0].at=(now-chrono::Duration::minutes(2)).to_rfc3339();
+  record_credit_marks(&db,&state).unwrap();record_credit_marks(&db,&state).unwrap();
+  let rows=events(&db).unwrap();assert_eq!(rows.len(),1);assert_eq!(rows[0]["kind"],"banked_reset");
  }
  #[test]fn global_reset_backfills_only_verified_nearby_events(){
   let db=Connection::open_in_memory().unwrap();

@@ -126,10 +126,10 @@ try:
             page.evaluate("mockPairFail=false")
             page.locator("#sync-code").fill("A"*64)
             page.locator("#sync-pair").click()
-            expect(page.locator("#sync-status")).to_contain_text("主控：電腦（另一裝置）" if android else "主控：電腦（本機）")
-            expect(page.locator("#sync-status")).to_contain_text("本機同步完成")
+            expect(page.locator("#sync-status")).to_contain_text("主控：電腦")
+            expect(page.locator("#sync-status")).to_contain_text("同步完成")
             expect(page.locator("#sync-status")).to_contain_text("電腦")
-            expect(page.locator("#sync-status")).to_contain_text("最近同步")
+            assert "最近同步" not in page.locator("#sync-status").inner_text()
             expect(page.locator("#sync-code")).to_have_value("")
             expect(page.locator("#sync-details")).not_to_be_visible()
             expect(page.locator("#sync-toggle")).to_have_attribute("aria-expanded","false")
@@ -143,11 +143,11 @@ try:
             if android:
                 page.evaluate("Object.assign(mockStatus,{role:'leader',leader:'android'})")
                 page.locator("#sync-recheck").click()
-                expect(page.locator("#sync-status")).to_contain_text("主控：手機（本機）")
+                expect(page.locator("#sync-status")).to_contain_text("主控：手機")
             page.evaluate("Object.assign(mockStatus,{leader_expires_at:Math.floor(Date.now()/1000)-1})")
             page.locator("#sync-recheck").click()
             expect(page.locator("#sync-status")).to_contain_text("主控待確認")
-            assert "本機同步完成" not in page.locator("#sync-status").inner_text()
+            assert "同步完成" not in page.locator("#sync-status").inner_text()
             page.evaluate("Object.assign(mockStatus,{leader_expires_at:Math.floor(Date.now()/1000)+120,has_more:true,backlog:24,history_complete:false})")
             page.locator("#sync-recheck").click()
             expect(page.locator("#sync-status")).to_contain_text("待傳 24 筆")
@@ -176,17 +176,17 @@ try:
             if page.locator("#sync-toggle").get_attribute("aria-expanded")=="false":
                 page.locator("#sync-toggle").click()
             page.locator("#sync-recheck").click()
-            expect(page.locator("#sync-status")).to_contain_text("（本機）")
+            expect(page.locator("#sync-status")).to_contain_text("主控："+("手機" if android else "電腦"))
             page.locator('[data-tab="status"]' if android else '[data-group="usage"]').click()
-            expect(page.locator("#home-sync-status")).to_contain_text("主控："+("手機" if android else "電腦")+"（本機）")
-            # Both refresh buttons run one official+relay refresh, reload the union
+            expect(page.locator("#home-sync-status")).to_contain_text("主控："+("手機" if android else "電腦"))
+            # The homepage refresh button runs one official+relay refresh, reload the union
             # and confirm the coordinator state. No second network exchange.
-            expect(page.locator("#top-refresh")).to_have_attribute("aria-label","更新狀態")
+            expect(page.locator("#top-refresh")).to_have_count(0)
             expect(page.locator("#check")).to_have_text("更新狀態")
             before=page.evaluate("mockCalls.length")
-            page.locator("#top-refresh").click()
+            page.locator("#check").click()
             page.wait_for_function("(before)=>mockCalls.slice(before).includes('refresh') && mockCalls.slice(before).includes('get_local_state')",arg=before)
-            expect(page.locator("#top-refresh")).to_be_enabled()
+            expect(page.locator("#check")).to_be_enabled()
             assert page.evaluate("mockMerged") is True
             assert page.evaluate("(before)=>mockCalls.slice(before).filter(x=>x==='refresh').length",arg=before)==1
             assert not page.evaluate("(before)=>mockCalls.slice(before).includes('sync_now')",arg=before)
