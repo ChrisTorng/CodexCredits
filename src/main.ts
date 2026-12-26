@@ -11,7 +11,7 @@ import {CanvasRenderer} from "echarts/renderers";
 echarts.use([LineChart,GridComponent,TooltipComponent,LegendComponent,TitleComponent,MarkLineComponent,GraphicComponent,CanvasRenderer]);
 import {actualFiveHourWindows,observedQuotaWindows,eventConfirmedFiveHourWindows,historyScheduleGuides,interruptAtNextReset,idealSegment,idealQuotaSegment,windowBoundaries,readableBoundaries,clockLabel,FIVE_HOUR_MS,historyObservationLines} from "./chart-windows";
 import {buildHistoryFeed} from "./history-feed";
-import {globalResetSummary} from "./global-reset-ui";
+import {globalResetSummary,announcedDeadline,type GlobalResetSummary} from "./global-reset-ui";
 import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,bankedCountdown,bankedResetEligibility,bankedQuotaLabel,quotaInteriorTicks,timelineTicks,historyFallbackTicks,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents} from "./credit-ui";
 import "./style.css";
 
@@ -22,7 +22,7 @@ type Override={enabled:boolean;rules:Rule[];resume_auto_count?:number|null};
 type Settings={mode:Mode;missed_anchor_policy:MissedPolicy;sampling_minutes:number;retention_days:number;rules:Rule[];overrides:Record<string,Override>;ntfy_topic:string;theme:string;native_notify_enabled:boolean};
 type Usage={five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null;primary_confirmed:boolean;plan:string;allowed:boolean;limit_reached:boolean;checked_at:string};
 type Credit={id:string;title:string;description:string;expires_at:string};
-type Snapshot={settings:Settings;usage:Usage|null;credits:{count:number;available:Credit[];checked_at?:string|null}|null;global:{last_reset_at:string|null;age_days:number|null;p24:number|null;p48:number|null;avg_days:number|null;median_days:number|null;median_estimate_at:string|null}|null;armed:boolean;ntfy_status:string;next:{at:number;kind:string;reason:string;auto_count:number}|null;projected_busy_until?:number|null;error:string|null;signed_in:boolean;refresh_in_progress?:boolean};
+type Snapshot={settings:Settings;usage:Usage|null;credits:{count:number;available:Credit[];checked_at?:string|null}|null;global:GlobalResetSummary|null;armed:boolean;ntfy_status:string;next:{at:number;kind:string;reason:string;auto_count:number}|null;projected_busy_until?:number|null;error:string|null;signed_in:boolean;refresh_in_progress?:boolean};
 type SyncStatus={enabled:boolean;endpoint:string|null;paired:boolean;role:"leader"|"follower"|"offline"|"disabled";leader:"desktop"|"android"|null;updated_at:number|null;error:string|null;version:string;leader_expires_at?:number|null;uploaded?:number;downloaded?:number;backlog?:number;has_more?:boolean;history_complete?:boolean};
 type Sample={at:string;five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null;primary_confirmed?:boolean|null};
 type Event={at:string;kind:string;detail:string};
@@ -37,7 +37,7 @@ app.innerHTML=[
 '<p id="account" class="account" role="status" hidden></p>',
 '<p id="home-sync-status" class="sync-summary" role="status" aria-live="polite">跨裝置同步：確認中…</p>',
 '<section class="card quota"><div class="card-title"><strong>5 小時</strong><div class="quota-values"><span id="primary-deviation" class="quota-deviation"></span><strong id="primary-percent">—</strong></div></div><div class="quota-chart" id="primary-chart"></div><div class="chart-readout" id="primary-chart-readout" aria-live="off"></div></section>',
-'<section class="card quota"><div class="card-title"><strong>週用量 <small class="weekly-grid-note" title="依實測估計，非官方固定額度">每格≈15.6%</small></strong><div class="quota-values"><span id="weekly-deviation" class="quota-deviation"></span><strong id="weekly-percent">—</strong></div></div><div class="quota-chart" id="weekly-chart"></div><div class="chart-readout" id="weekly-chart-readout" aria-live="off"></div></section>',
+'<section class="card quota weekly-quota"><div class="card-title"><strong>週用量 <small class="weekly-grid-note" title="依實測估計，非官方固定額度">每格≈15.6%</small></strong><div class="quota-values"><span id="weekly-deviation" class="quota-deviation"></span><strong id="weekly-percent">—</strong></div></div><div class="quota-chart" id="weekly-chart"></div><div class="chart-readout" id="weekly-chart-readout" aria-live="off"></div></section>',
 '<section class="card compact"><h2>下一次排程</h2><p id="status-next">尚未排程</p></section>',
 '<p id="trigger-preview" class="note">請先登入</p>',
 '<div class="button-row"><button id="check" class="action">更新狀態</button><button id="trigger" class="action" title="以最小 Codex 請求開始 5 小時用量視窗">開始 5h</button></div>',
@@ -191,7 +191,9 @@ function renderSync(){
  if(!signed)details.push("請先登入 ChatGPT");
  const summary=details.join(" · ");
  $("sync-status").textContent=summary;
- $("home-sync-status").textContent=summary;
+ const updating=refreshing||!!snapshot?.refresh_in_progress;
+ $("home-sync-status").textContent=updating?
+  (current?"主控："+platform(s?.leader??null)+" · ":"")+"更新中…":summary;
  $("home-sync-status").dataset.quality=quality;
  $("sync-status").dataset.quality=quality;
  // Keep the two main screens compact; transfer counts are in expanded details.
@@ -616,9 +618,11 @@ function bindChartReadout(id:string,chart:echarts.ECharts,data:ReadoutData){
  if(chartSelection[id]!=null)updateChartReadout(id,chartSelection[id]);
 }
 function timelineMarks(start:number,end:number,now:number){
- return resetMarkers(events,snapshot?.credits?.available??[],snapshot?.global?.last_reset_at,start,end,now).map(m=>{
-  const color=m.kind==="global"?"#9c77c9":m.kind==="used"?"#2d9e83":m.kind==="possible"?"#aa8b58":"#e05252";
-  return {xAxis:m.at,lineStyle:{color,width:1.5,type:"dashed" as const},
+ const markers=resetMarkers(events,snapshot?.credits?.available??[],snapshot?.global?.last_reset_at,start,end,now);
+ const deadline=announcedDeadline(snapshot?.global,now);
+ return [...markers,...(deadline!==null&&deadline>=start&&deadline<=end?[{at:deadline,label:"Global 公告期限",kind:"announced" as const}]:[])].map(m=>{
+  const color=m.kind==="announced"?"#8068ce":m.kind==="global"?"#9c77c9":m.kind==="used"?"#2d9e83":m.kind==="possible"?"#aa8b58":"#e05252";
+  return {xAxis:m.at,lineStyle:{color,width:1.5,type:m.kind==="announced"?"dotted" as const:"dashed" as const},
    label:{show:true,formatter:m.label,position:((m.at-start)/(end-start)<.08?"insideEndBottom":"insideEndTop") as "insideEndTop"|"insideEndBottom",rotate:90,color,fontSize:9}};
  });
 }
@@ -767,9 +771,9 @@ function render(){
  if(!s.signed_in||authInvalid){if(!requestedLoginPage){requestedLoginPage=true;showPage("settings");}}else{requestedLoginPage=false;}
  const updating=refreshing||!!s.refresh_in_progress;
  const account=$("account");
- account.hidden=s.signed_in&&!authInvalid&&!updating&&!s.error;
+ account.hidden=s.signed_in&&!authInvalid&&!s.error;
  account.textContent=!s.signed_in?"請前往設定登入":authInvalid?"登入已失效，請重新登入":
-  updating?"更新中…":s.error?"更新失敗，保留上次採樣":"";
+  s.error?"更新失敗，保留上次採樣":"";
  ($("check") as HTMLButtonElement).disabled=updating||!s.signed_in;
  $("primary-percent").textContent=percent(u?.five_hour);
  $("weekly-percent").textContent=percent(u?.weekly);
@@ -781,7 +785,7 @@ function render(){
  const checkedAt=u?.checked_at?Date.parse(u.checked_at):0;
  const stale=!Number.isFinite(checkedAt)||checkedAt<=0||Date.now()-checkedAt>15*60000;
  $("trigger-preview").textContent=!s.signed_in?"請先登入":
-   stale?(updating?"更新狀態中…":u?.checked_at?"上次採樣 "+fdate(u.checked_at)+" · 請更新狀態":"尚無最新用量 · 請更新狀態"):
+   stale?(u?.checked_at?"上次採樣 "+fdate(u.checked_at)+" · 請更新狀態":"尚無最新用量 · 請更新狀態"):
    confirmed?"5h 視窗已確認啟動 · 下次可開始："+fdate(u?.five_reset):
    "5h 尚未確認啟動 · 可立即開始（目前重置時間可能只是預估）";
  ($("trigger") as HTMLButtonElement).disabled=!s.signed_in||stale||confirmed||!u?.allowed||u?.weekly===100;

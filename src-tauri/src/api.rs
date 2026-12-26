@@ -97,7 +97,10 @@ impl Credits{
  }
 }
 #[derive(Debug,Clone,Serialize,Deserialize,Default)]
-pub struct Global {pub last_reset_at:Option<String>,pub age_days:Option<f64>,pub p24:Option<i64>,pub p48:Option<i64>,pub avg_days:Option<f64>,pub median_days:Option<f64>,pub median_estimate_at:Option<String>}
+pub struct Global {pub last_reset_at:Option<String>,pub age_days:Option<f64>,pub p24:Option<i64>,pub p48:Option<i64>,pub avg_days:Option<f64>,pub median_days:Option<f64>,pub median_estimate_at:Option<String>,
+ #[serde(default)] pub forecast_checked_at:Option<String>,
+ #[serde(default)] pub announced_deadline_at:Option<String>,
+ #[serde(default)] pub announcement_post_at:Option<String>}
 fn bucket(root:&Value,name:&str)->(Option<f64>,Option<String>){
  let b=&root[name];
  let pct=b["used_percent"].as_f64().filter(|n|n.is_finite()).map(|n|n.clamp(0.,100.));
@@ -213,6 +216,43 @@ pub async fn trigger_minimal(token:&str,account_id:Option<&str>)->Result<(),Stri
  let raw=response.text().await.map_err(|e|format!("Codex 串流中斷，完成狀態不明：{e}"))?;
  completed_codex_stream(&raw)
 }
+// Only a dated global commitment, not the site's statistical forecast or a
+// banked-reset opportunity. A deadline is not proof that the reset occurred.
+fn apply_global_forecast(global:&mut Global,forecast:&Value,now_ms:i64){
+ let checked=forecast["updated_at"].as_str().unwrap_or("");
+ if stamp(checked)<=0||stamp(checked)>now_ms+60_000{return}
+ global.forecast_checked_at=Some(checked.into());
+ global.announced_deadline_at=None;global.announcement_post_at=None;
+ let signal=&forecast["official_signal"];
+ let display=&forecast["reset_outlook"]["display_signal"];
+ let window=&signal["window"];
+ let post=signal["at"].as_str().unwrap_or("");
+ let target=window["target_at"].as_str().unwrap_or("");
+ let last=global.last_reset_at.as_deref().map(stamp).unwrap_or(0);
+ if forecast["mode"]=="announced"&&signal["signal_type"]=="dated_commitment"
+  &&display["reset_type"]=="global"&&display["tweet_id"]==signal["tweet_id"]
+  &&signal["tweet_id"].as_str().is_some_and(|id|!id.is_empty()&&id.bytes().all(|b|b.is_ascii_digit()))
+  &&forecast["latest_alert"]["state"]=="active"
+  &&forecast["latest_alert"]["id"]==signal["tweet_id"]
+  &&window["target_kind"]=="deadline"&&window["target_at"]==window["end_at"]
+  &&stamp(post)>last&&stamp(post)<=now_ms&&stamp(target)>now_ms&&stamp(target)>stamp(post){
+  global.announced_deadline_at=Some(target.into());global.announcement_post_at=Some(post.into());
+ }
+}
+impl Global{
+ pub fn merge_forecast(&mut self,old:&Self){
+  let before=old.forecast_checked_at.as_deref().map(stamp).unwrap_or(0);
+  let after=self.forecast_checked_at.as_deref().map(stamp).unwrap_or(0);
+  if before>after{
+   self.forecast_checked_at=old.forecast_checked_at.clone();
+   self.announced_deadline_at=old.announced_deadline_at.clone();
+   self.announcement_post_at=old.announcement_post_at.clone();
+  }
+  if self.announcement_post_at.as_deref().map(stamp).unwrap_or(0)<=self.last_reset_at.as_deref().map(stamp).unwrap_or(0){
+   self.announced_deadline_at=None;self.announcement_post_at=None;
+  }
+ }
+}
 pub async fn global_reset()->Result<(Global,Vec<i64>),String>{
  let client=http()?;
  let response=client.get("https://codex-reset.com/api/timeline")
@@ -248,8 +288,13 @@ pub async fn global_reset()->Result<(Global,Vec<i64>),String>{
  let avg=if gaps.is_empty(){None}else{Some(gaps.iter().sum::<f64>()/gaps.len() as f64)};
  let median=if gaps.is_empty(){None}else{
   let n=gaps.len();Some(if n%2!=0{gaps[n/2]}else{(gaps[n/2-1]+gaps[n/2])/2.})};
- Ok((Global{last_reset_at:last,age_days:None,p24:None,p48:None,
-  avg_days:avg,median_days:median,median_estimate_at:None},verified_resets))
+ let mut global=Global{last_reset_at:last,avg_days:avg,median_days:median,..Default::default()};
+ if let Ok(response)=client.get("https://codex-reset.com/api/forecast").timeout(std::time::Duration::from_secs(8)).header("User-Agent","CodexCredits/0.2").send().await{
+  if response.status().is_success(){
+   if let Ok(forecast)=response.json::<Value>().await{apply_global_forecast(&mut global,&forecast,chrono::Utc::now().timestamp_millis());}
+  }
+ }
+ Ok((global,verified_resets))
 }
 pub async fn ntfy_send(topic:&str,title:&str,message:&str)->Result<(),String>{
  let url=url::Url::parse(topic).map_err(|_|"ntfy 網址格式錯誤")?;
@@ -266,6 +311,23 @@ pub async fn ntfy_send(topic:&str,title:&str,message:&str)->Result<(),String>{
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn global_forecast_uses_dated_global_commitment_only(){
+  let now=stamp("2026-12-26T05:20:00Z");
+  let mut g=Global{last_reset_at:Some("2026-12-25T22:49:12Z".into()),..Default::default()};
+  let mut data=serde_json::json!({"mode":"announced","updated_at":"2026-12-26T05:19:00Z",
+   "official_signal":{"tweet_id":"123","signal_type":"dated_commitment","at":"2026-12-25T22:49:48Z","window":{"target_kind":"deadline","target_at":"2026-12-27T00:00:00Z","end_at":"2026-12-27T00:00:00Z"}},
+   "reset_outlook":{"display_signal":{"tweet_id":"123","reset_type":"global"}},
+   "latest_alert":{"state":"active","id":"123"}});
+  apply_global_forecast(&mut g,&data,now);
+  assert_eq!(g.announced_deadline_at.as_deref(),Some("2026-12-27T00:00:00Z"));
+  let mut stale=Global{last_reset_at:g.last_reset_at.clone(),..Default::default()};
+  stale.merge_forecast(&g);assert_eq!(stale.announced_deadline_at,g.announced_deadline_at);
+  stale.last_reset_at=Some("2026-12-26T03:00:00Z".into());
+  stale.merge_forecast(&g);assert!(stale.announced_deadline_at.is_none());
+  apply_global_forecast(&mut g,&data,stamp("2026-12-27T00:00:00Z"));assert!(g.announced_deadline_at.is_none());
+  data["reset_outlook"]["display_signal"]["reset_type"]=serde_json::json!("banked");
+  apply_global_forecast(&mut g,&data,now);assert!(g.announced_deadline_at.is_none());
+ }
  #[test]fn stale_credit_list_never_resurrects_consumed_id(){
   let at=1800000000000;
   let iso=|ms|chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339();

@@ -14,3 +14,11 @@ test("a future/invalid last reset is never presented as history",()=>{
   Date.parse("2026-12-23T12:00:00Z")),/時間異常/);
  assert.match(globalResetSummary(null),/尚無資料/);
 });
+test("only a still-pending dated announcement appears, not a historic estimate",()=>{
+ const now=Date.parse("2026-12-26T05:20:00Z");
+ const g={last_reset_at:"2026-12-25T22:49:12Z",avg_days:3,median_days:2,
+  announcement_post_at:"2026-12-25T22:49:48Z",announced_deadline_at:"2026-12-27T00:00:00Z"};
+ assert.match(globalResetSummary(g,now),/公告最遲/);
+ assert.doesNotMatch(globalResetSummary(g,Date.parse("2026-12-27T00:00:00Z")),/公告最遲/);
+ assert.doesNotMatch(globalResetSummary({...g,last_reset_at:"2026-12-26T04:00:00Z"},now),/公告最遲/);
+});

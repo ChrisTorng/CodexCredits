@@ -162,9 +162,11 @@ fn merge_global_state(s:&State,incoming:&api::Global)->Result<(),String>{
  let mut global=s.global.lock().unwrap();
  if global.as_ref().and_then(|g|g.last_reset_at.as_deref()).map(api::stamp).unwrap_or(0)>stamp{return Ok(())}
  let db=s.db.lock().unwrap();
- storage::save_cached(&db,"last_global",incoming)?;
+ let mut merged=incoming.clone();
+ if let Some(old)=global.as_ref(){merged.merge_forecast(old);}
+ storage::save_cached(&db,"last_global",&merged)?;
  storage::record_public_global_resets(&db,&[stamp/1000],retain)?;
- *global=Some(incoming.clone());
+ *global=Some(merged);
  Ok(())
 }
 fn record(s:&State,kind:&str,message:&str){
@@ -376,7 +378,7 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
    Err(e)=>record(s,"warning",&format!("Banked Reset 查詢失敗: {e}")),
   }
  }
- let check_global={let last=s.last_global.lock().unwrap();force_aux||now()-*last>=21600};
+ let check_global={let last=s.last_global.lock().unwrap();force_aux||now()-*last>=3600};
  if check_global{
   match api::global_reset().await{
    Ok((value,verified))=>{

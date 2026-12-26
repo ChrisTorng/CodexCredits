@@ -33,6 +33,11 @@ MOCK = r"""
  const peerSample=sample(now-5*60_000,3);
  window.mockMerged=false;
  window.mockQuotaFail=false;
+ window.mockGlobalFixture=()=>{
+  snapshot.global={last_reset_at:iso(now-3600000),avg_days:3,median_days:2,
+   announcement_post_at:iso(now-3500000),announced_deadline_at:iso(now+1800000),forecast_checked_at:iso(now)};
+ };
+ window.mockSlowRefresh=false;
 
  window.mockBankedId=null;
  window.mockArmId=null;
@@ -57,6 +62,7 @@ MOCK = r"""
    if(cmd==='get_local_state')return {snapshot,history,events:[]};
    if(cmd==='get_snapshot')return snapshot;
    if(cmd==='refresh'){
+    if(mockSlowRefresh)await new Promise(r=>setTimeout(r,1200));
     if(mockStatus.paired&&!mockMerged){history.push(peerSample);mockMerged=true;}
     if(mockQuotaFail)throw new Error("mock official quota error");
     return snapshot;
@@ -172,7 +178,7 @@ try:
                 expect(page.locator("#mode")).to_be_disabled()
                 expect(page.locator("#sync-plan-note")).to_contain_text("主要裝置")
                 page.locator('[data-tab="settings"]').click()
-            page.evaluate("Object.assign(mockStatus,{role:'leader',leader:"+("'android'" if android else "'desktop'")+"});mockBankedFixture()")
+            page.evaluate("mockGlobalFixture();Object.assign(mockStatus,{role:'leader',leader:"+("'android'" if android else "'desktop'")+"});mockBankedFixture()")
             if page.locator("#sync-toggle").get_attribute("aria-expanded")=="false":
                 page.locator("#sync-toggle").click()
             page.locator("#sync-recheck").click()
@@ -183,8 +189,13 @@ try:
             # and confirm the coordinator state. No second network exchange.
             expect(page.locator("#top-refresh")).to_have_count(0)
             expect(page.locator("#check")).to_have_text("更新狀態")
+            expect(page.locator("#global-reset-source")).to_contain_text("公告最遲")
+            assert page.locator("#weekly-chart").evaluate("e=>e.clientHeight") > page.locator("#primary-chart").evaluate("e=>e.clientHeight") + 40
+            page.evaluate("mockSlowRefresh=true")
             before=page.evaluate("mockCalls.length")
             page.locator("#check").click()
+            expect(page.locator("#home-sync-status")).to_contain_text("更新中")
+            expect(page.locator("#account")).not_to_be_visible()
             page.wait_for_function("(before)=>mockCalls.slice(before).includes('refresh') && mockCalls.slice(before).includes('get_local_state')",arg=before)
             expect(page.locator("#check")).to_be_enabled()
             assert page.evaluate("mockMerged") is True

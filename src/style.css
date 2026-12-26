@@ -232,3 +232,7 @@ button.primary{color:#fff;background:var(--blue);border-color:var(--blue)}
 
 .global-source-line{display:flex;align-items:baseline;justify-content:space-between;font-size:11px!important;gap:4px;color:var(--sub)}
 #open-global-reset-source{color:var(--sub);font-size:11px;min-height:0;padding:0;border:0;background:none;text-decoration:underline;border-radius:0}
+
+/* Extra plot space for the weekly 15.6% guide lines. */
+.weekly-quota{height:194px;min-height:194px}
+#weekly-chart{height:142px}

@@ -23,6 +23,7 @@ final class UsageHistory {
         return days*24*60*60_000L;
     }
     private static final String RESET_API="https://codex-reset.com/api/timeline";
+    private static final String FORECAST_API="https://codex-reset.com/api/forecast";
     private static final String KEY_GLOBAL_STATS="global_reset_stats_v1";
     private static final String KEY_GLOBAL_STATS_AT="global_reset_stats_at_v1";
 
@@ -48,9 +49,11 @@ final class UsageHistory {
         final double ageDays,avgDays,medianDays;
         final int p24,p48;
         final long medianEstimateAt;
-        GlobalResetStats(long last,double age,double avg,double median,int p24,int p48,long estimate){
+        final String forecastCheckedAt,announcedDeadlineAt,announcementPostAt;
+        GlobalResetStats(long last,double age,double avg,double median,int p24,int p48,long estimate,String checked,String deadline,String post){
             this.lastResetAt=last;this.ageDays=age;this.avgDays=avg;this.medianDays=median;
             this.p24=p24;this.p48=p48;this.medianEstimateAt=estimate;
+            this.forecastCheckedAt=checked;this.announcedDeadlineAt=deadline;this.announcementPostAt=post;
         }
     }
 
@@ -126,7 +129,8 @@ final class UsageHistory {
         return new JSONObject().put("last_reset_at",Instant.ofEpochMilli(g.lastResetAt).toString())
             .put("age_days",JSONObject.NULL).put("avg_days",g.avgDays)
             .put("median_days",g.medianDays).put("p24",JSONObject.NULL).put("p48",JSONObject.NULL)
-            .put("median_estimate_at",JSONObject.NULL);
+            .put("median_estimate_at",JSONObject.NULL)
+            .put("forecast_checked_at",g.forecastCheckedAt).put("announced_deadline_at",g.announcedDeadlineAt).put("announcement_post_at",g.announcementPostAt);
     }
     static void applyPortableGlobal(Context c,JSONObject remote)throws Exception{
         if(remote==null)return;
@@ -137,6 +141,7 @@ final class UsageHistory {
             .put("age",(System.currentTimeMillis()-at)/86400_000d)
             .put("avg",remote.optDouble("avg_days",0)).put("median",remote.optDouble("median_days",0))
             .put("p24",-1).put("p48",-1).put("estimate",0);
+        mergeForecast(value,remote,current,at);
         prefs(c).edit().putString(KEY_GLOBAL_STATS,value.toString()).apply();
         publicResetEvent(c,at);
     }
@@ -153,16 +158,51 @@ final class UsageHistory {
                     o.optDouble("median",0),
                     o.optInt("p24",-1),
                     o.optInt("p48",-1),
-                    o.optLong("estimate",0));
+                    o.optLong("estimate",0),o.optString("forecast_checked_at",""),o.optString("announced_deadline_at",""),o.optString("announcement_post_at",""));
         }catch(Exception e){
             return null;
         }
     }
 
+    // Forecast metadata is independent from the observed reset time.
+    // Keep a newer observation when an old or offline peer syncs.
+    private static void mergeForecast(JSONObject value,JSONObject remote,GlobalResetStats current,long last)throws Exception{
+        String checked=remote.optString("forecast_checked_at","");
+        String deadline=remote.optString("announced_deadline_at","");
+        String post=remote.optString("announcement_post_at","");
+        if(current!=null&&CreditSyncState.stamp(current.forecastCheckedAt)>CreditSyncState.stamp(checked)){
+            checked=current.forecastCheckedAt;deadline=current.announcedDeadlineAt;post=current.announcementPostAt;
+        }
+        if(CreditSyncState.stamp(post)<=last){deadline="";post="";}
+        value.put("forecast_checked_at",checked).put("announced_deadline_at",deadline).put("announcement_post_at",post);
+    }
+
+    private static JSONObject globalForecast(JSONObject forecast,long last,long now)throws Exception{
+        JSONObject out=new JSONObject();
+        String checked=forecast.optString("updated_at","");
+        long checkedMs=CreditSyncState.stamp(checked);
+        if(checkedMs<=0||checkedMs>now+60_000L)return out;
+        out.put("forecast_checked_at",checked);
+        JSONObject signal=forecast.optJSONObject("official_signal"),outlook=forecast.optJSONObject("reset_outlook"),alert=forecast.optJSONObject("latest_alert");
+        if(signal==null||outlook==null||alert==null)return out;
+        JSONObject display=outlook.optJSONObject("display_signal"),window=signal.optJSONObject("window");
+        if(display==null||window==null)return out;
+        String id=signal.optString("tweet_id",""),post=signal.optString("at",""),target=window.optString("target_at","");
+        long posted=CreditSyncState.stamp(post),deadline=CreditSyncState.stamp(target);
+        if("announced".equals(forecast.optString("mode"))&&"dated_commitment".equals(signal.optString("signal_type"))
+          &&"global".equals(display.optString("reset_type"))&&id.matches("[0-9]+")&&id.equals(display.optString("tweet_id"))
+          &&"active".equals(alert.optString("state"))&&id.equals(alert.optString("id"))
+          &&"deadline".equals(window.optString("target_kind"))&&target.equals(window.optString("end_at"))
+          &&posted>last&&posted<=now&&deadline>now&&deadline>posted){
+            out.put("announced_deadline_at",target).put("announcement_post_at",post);
+        }
+        return out;
+    }
+
     static void refreshGlobalResetStats(Context c,boolean force){
         long now=System.currentTimeMillis();
         long lastCheck=prefs(c).getLong(KEY_GLOBAL_STATS_AT,0);
-        if(!force&&now-lastCheck<6*60*60_000L)return;
+        if(!force&&now-lastCheck<60*60_000L)return;
         try{
             CodexClient cli=new CodexClient(c);
             long lastReset=0;
@@ -220,6 +260,9 @@ final class UsageHistory {
                     .put("p24",-1)
                     .put("p48",-1)
                     .put("estimate",0);
+            JSONObject forecast=new JSONObject();
+            try{forecast=globalForecast(new JSONObject(cli.getPublicJson(FORECAST_API,"CodexCredits/2.0.40")),lastReset, System.currentTimeMillis());}catch(Exception ignored){}
+            mergeForecast(out, forecast, loadGlobalResetStats(c),lastReset);
             prefs(c).edit()
                     .putString(KEY_GLOBAL_STATS,out.toString())
                     .putLong(KEY_GLOBAL_STATS_AT,now)
