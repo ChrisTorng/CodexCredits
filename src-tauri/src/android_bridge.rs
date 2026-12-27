@@ -67,6 +67,7 @@ pub fn credential_remove(key:&str)->Result<(),String>{
 pub fn sync_auth(value:&str)->Result<(),String>{call("syncAuth",&[value]).map(|_|())}
 pub fn clear_auth()->Result<(),String>{call("clearAuth",&[]).map(|_|())}
 pub fn open_url(value:&str)->Result<(),String>{call("openUrl",&[value]).map(|_|())}
+pub fn set_ui_language(value:&str)->Result<(),String>{call("setUiLanguage",&[value]).map(|_|())}
 pub fn sync_settings(value:&str)->Result<(),String>{call("syncSettings",&[value]).map(|_|())}
 pub fn arm_banked(id:Option<&str>)->Result<(),String>{
     let action=id.map(|id|format!("arm:{id}")).unwrap_or_else(||"cancel".into());

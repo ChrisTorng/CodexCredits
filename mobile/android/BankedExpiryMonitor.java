@@ -52,7 +52,7 @@ final class BankedExpiryMonitor {
             Scheduler.note(context,"Banked Reset "+message);
             AndroidNotifications.post(context,"Banked Reset 即將到期",message);
             if(!ntfy.isEmpty()){
-                try{new CodexClient(context).sendNtfy(ntfy,"Banked Reset 即將到期",message);}
+                try{new CodexClient(context).sendNtfy(ntfy,UiLocale.text(context,"Banked Reset 即將到期"),UiLocale.text(context,message));}
                 catch(Exception e){Scheduler.note(context,"Banked Reset ntfy 通知失敗: "+e.getClass().getSimpleName());}
             }
         }catch(Exception e){

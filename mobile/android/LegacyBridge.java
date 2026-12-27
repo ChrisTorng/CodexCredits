@@ -212,6 +212,15 @@ public final class LegacyBridge {
         return "ok";
     }
     @Keep
+    public static String setUiLanguage(Context c,String value){
+        if(!"system".equals(value)&&!"zh-TW".equals(value)&&!"en".equals(value))
+            throw new IllegalArgumentException("Unsupported UI language");
+        if(!Scheduler.prefs(c).edit().putString("ui_language",value).commit())
+            throw new IllegalStateException("Language preference save failed");
+        AndroidNotifications.ensureChannel(c);
+        return "ok";
+    }
+    @Keep
     public static String syncSettings(Context c,String json){
         try {
             JSONObject s=new JSONObject(json);

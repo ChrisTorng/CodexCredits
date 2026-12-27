@@ -46,6 +46,7 @@ fn settings(p:&Value)->Result<Settings,String>{
     s.sampling_minutes=if [10,15,30,60].contains(&m){m}else{10};
     s.theme=p.get("theme_mode").and_then(Value::as_str)
         .filter(|s|["system","light","dark"].contains(s)).unwrap_or("system").into();
+    s.language=p.get("ui_language").and_then(Value::as_str).filter(|v|["system","zh-TW","en"].contains(v)).unwrap_or("system").into();
     s.native_notify_enabled=p.get("android_notifications_enabled")
         .and_then(Value::as_bool).unwrap_or(true);
     let topic=p.get("ntfy_url").and_then(Value::as_str).unwrap_or("");

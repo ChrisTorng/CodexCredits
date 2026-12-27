@@ -54,12 +54,22 @@ pub fn tooltip(usage:Option<&Usage>,now:i64)->String{
   pct(v.five_hour),readable_reset(v.five_reset.as_deref(),now),
   pct(v.weekly),readable_reset(v.weekly_reset.as_deref(),now))
 }
-pub fn refresh(app:&AppHandle,usage:Option<&Usage>){
+pub fn refresh(app:&AppHandle,usage:Option<&Usage>,language:&str){
  if let Some(tray)=app.tray_by_id("quota"){
   let now=chrono::Utc::now().timestamp();
   let _=tray.set_icon(Some(icon(usage,now)));
-  let _=tray.set_tooltip(Some(tooltip(usage,now)));
+  let _=tray.set_tooltip(Some(crate::locale::translate(&tooltip(usage,now),language)));
  }
+}
+pub fn localize_menu(app:&AppHandle,language:&str)->tauri::Result<()>{
+ use tauri::menu::{Menu,MenuItem,PredefinedMenuItem};
+ if let Some(tray)=app.tray_by_id("quota"){
+  let show=MenuItem::with_id(app,"show",crate::locale::translate("開啟 Codex Credits",language),true,None::<&str>)?;
+  let quit=MenuItem::with_id(app,"quit",crate::locale::translate("結束並停止監測",language),true,None::<&str>)?;
+  let separator=PredefinedMenuItem::separator(app)?;
+  tray.set_menu(Some(Menu::with_items(app,&[&show,&separator,&quit])?))?;
+ }
+ Ok(())
 }
 #[cfg(test)]
 mod tests{

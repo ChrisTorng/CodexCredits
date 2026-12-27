@@ -25,14 +25,14 @@ public final class AlarmWorkService extends Service {
         latestStartId=startId;
         NotificationManager nm=(NotificationManager)getSystemService(NOTIFICATION_SERVICE);
         if(Build.VERSION.SDK_INT>=26){
-            NotificationChannel channel=new NotificationChannel(CHANNEL,"排程執行中",NotificationManager.IMPORTANCE_LOW);
+            NotificationChannel channel=new NotificationChannel(CHANNEL,UiLocale.text(this,"排程執行中"),NotificationManager.IMPORTANCE_LOW);
             channel.setShowBadge(false);
             nm.createNotificationChannel(channel);
         }
         Notification.Builder builder=Build.VERSION.SDK_INT>=26?new Notification.Builder(this,CHANNEL):
             new Notification.Builder(this);
         builder.setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("Codex Credits").setContentText("正在執行已設定的排程")
+            .setContentTitle("Codex Credits").setContentText(UiLocale.text(this,"正在執行已設定的排程"))
             .setOngoing(true).setShowWhen(false).setOnlyAlertOnce(true);
         try{startForeground(NOTIFICATION_ID,builder.build());}
         catch(RuntimeException e){

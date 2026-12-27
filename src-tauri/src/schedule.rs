@@ -39,10 +39,11 @@ pub struct Settings {
  #[serde(default)]pub overrides:BTreeMap<String,Override>,
  #[serde(default)]pub ntfy_topic:String,
  #[serde(default="default_theme")]pub theme:String,
+ #[serde(default="default_theme")]pub language:String,
  #[serde(default)]pub native_notify_enabled:bool,
 }
 impl Default for Settings{
- fn default()->Self{Self{mode:Mode::Off,missed_anchor_policy:MissedAnchorPolicy::default(),sampling_minutes:10,retention_days:8,rules:vec![Rule::default()],overrides:BTreeMap::new(),ntfy_topic:String::new(),theme:"system".into(),native_notify_enabled:false}}
+ fn default()->Self{Self{mode:Mode::Off,missed_anchor_policy:MissedAnchorPolicy::default(),sampling_minutes:10,retention_days:8,rules:vec![Rule::default()],overrides:BTreeMap::new(),ntfy_topic:String::new(),theme:"system".into(),language:"system".into(),native_notify_enabled:false}}
 }
 impl Settings{
  pub fn valid(&self)->bool{
@@ -56,6 +57,7 @@ impl Settings{
   && self.overrides.iter().all(|(date,ov)|NaiveDate::parse_from_str(date,"%Y-%m-%d").is_ok()
       &&ov.resume_auto_count.is_none_or(|n|n<=6) &&ov.rules.len()<=100 &&ov.rules.iter().all(Rule::valid) &&(!ov.enabled||(!has_resume_anchor_overlap(&ov.rules,false)&&conflict_ids(&ov.rules,false).is_empty())))
   &&["system","light","dark"].contains(&self.theme.as_str())
+  &&["system","zh-TW","en"].contains(&self.language.as_str())
   && (self.ntfy_topic.is_empty() || ntfy_valid(&self.ntfy_topic))
  }
  pub fn resume_for_date(&self,date:NaiveDate)->Option<u8>{

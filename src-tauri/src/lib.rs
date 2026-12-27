@@ -5,6 +5,7 @@ mod credentials;
 mod oauth;
 mod engine;
 mod banked_reminder;
+mod locale;
 #[cfg(not(target_os="android"))] mod device_sync;
 #[cfg(desktop)] mod tray_status;
 #[cfg(target_os="android")] mod android_bridge;
@@ -399,7 +400,7 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
   }
  }
  #[cfg(desktop)]
- tray_status::refresh(&s.app,Some(&value));
+ tray_status::refresh(&s.app,Some(&value),&s.settings.lock().unwrap().language);
  #[cfg(not(target_os="android"))]
  {
   let credits_snapshot={s.credits.lock().unwrap().clone()};
@@ -436,14 +437,15 @@ async fn remind_expiring_banked(s:&State,credits:&api::Credits){
 }
 async fn notify(s:&State,title:&str,message:&str){
  let settings=s.settings.lock().unwrap().clone();
+ let localized_title=locale::translate(title,&settings.language);let localized_message=locale::translate(message,&settings.language);
  if settings.native_notify_enabled{
-  if let Err(e)=s.app.notification().builder().title(title).body(message).show(){
+  if let Err(e)=s.app.notification().builder().title(&localized_title).body(&localized_message).show(){
    record(s,"warning",&format!("Windows 通知發送失敗: {e}"));
   }
  }
  let url=settings.ntfy_topic;
  if !url.is_empty(){
-  let result=api::ntfy_send(&url,title,message).await;
+  let result=api::ntfy_send(&url,&localized_title,&localized_message).await;
   *s.ntfy_status.lock().unwrap()=match result{
    Ok(_)=>format!("已發送 · {title}"),
    Err(e)=>format!("發送失敗: {e}")
@@ -590,7 +592,27 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
  return webbrowser::open(SOURCE).map_err(|e|e.to_string());
 }
 #[tauri::command]fn get_snapshot(s:tauri::State<'_,Arc<State>>)->Snapshot{snapshot(&s)}
-#[tauri::command]fn save_settings(s:tauri::State<'_,Arc<State>>,settings:schedule::Settings)->Result<Snapshot,String>{
+#[tauri::command]fn set_ui_language(s:tauri::State<'_,Arc<State>>,language:String)->Result<Snapshot,String>{
+ if !["system","zh-TW","en"].contains(&language.as_str()){return Err("Unsupported UI language".into());}
+ #[cfg(target_os="android")]
+ android_bridge::set_ui_language(&language)?;
+ {
+  let db=s.db.lock().unwrap();
+  let mut settings=s.settings.lock().unwrap();
+  let mut changed=settings.clone();
+  changed.language=language.clone();
+  storage::save_settings(&db,&changed)?;
+  settings.language=language.clone();
+ }
+ #[cfg(desktop)]
+ {
+  let _=tray_status::localize_menu(&s.app,&language);
+  tray_status::refresh(&s.app,s.usage.lock().unwrap().as_ref(),&language);
+ }
+ Ok(snapshot(&s))
+}
+#[tauri::command]fn save_settings(s:tauri::State<'_,Arc<State>>,mut settings:schedule::Settings)->Result<Snapshot,String>{
+ settings.language=s.settings.lock().unwrap().language.clone();
  if !settings.valid(){return Err("設定不正確：請檢查排程、ntfy 網址與採樣間隔".into())}
  #[cfg(not(target_os="android"))]
  if device_sync::enabled(&s)&&!device_sync::leader(&s){
@@ -624,9 +646,10 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
  if device_sync::enabled(&s){let state=s.inner().clone();tauri::async_runtime::spawn(async move{let _=device_sync::exchange(&state).await;let _=state.app.emit("credits:updated",());});}
  Ok(snapshot(&s))
 }
-#[tauri::command]async fn login_with_chatgpt(app:AppHandle,s:tauri::State<'_,Arc<State>>)->Result<Snapshot,String>{
+#[tauri::command]async fn login_with_chatgpt(app:AppHandle,s:tauri::State<'_,Arc<State>>,ui_locale:Option<String>)->Result<Snapshot,String>{
  let _busy=s.login_busy.try_lock().map_err(|_|"登入程序已進行中")?;
- let session=oauth::browser_login().await?;
+ let language=ui_locale.filter(|x|x=="en"||x=="zh-TW").unwrap_or_else(||s.settings.lock().unwrap().language.clone());
+ let session=oauth::browser_login(&language).await?;
  {let _action=s.action.lock().await;let _guard=s.updating.lock().await;
   #[cfg(not(target_os="android"))]
   {device_sync::invalidate(&s);
@@ -759,16 +782,16 @@ async fn consume(s:&State,allow_partial:bool,selected:Option<String>,manual:bool
  Ok(snapshot(&s))
 }
 #[tauri::command]async fn ntfy_test(s:tauri::State<'_,Arc<State>>)->Result<String,String>{
- let url=s.settings.lock().unwrap().ntfy_topic.clone();
+ let settings=s.settings.lock().unwrap().clone();let url=settings.ntfy_topic;
  if url.is_empty(){return Err("請先儲存 ntfy 網址".into())}
- let result=api::ntfy_send(&url,"Codex Credits 測試","ntfy 通知測試成功").await;
+ let result=api::ntfy_send(&url,&locale::translate("Codex Credits 測試",&settings.language),&locale::translate("ntfy 通知測試成功",&settings.language)).await;
  let msg=match &result{Ok(_)=>"已發送測試通知".into(),Err(e)=>format!("發送失敗: {e}")};
  *s.ntfy_status.lock().unwrap()=msg;
  result?;Ok(s.ntfy_status.lock().unwrap().clone())
 }
 #[tauri::command]fn native_notify_test(s:tauri::State<'_,Arc<State>>)->Result<String,String>{
- if !s.settings.lock().unwrap().native_notify_enabled{return Err("請先開啟系統通知".into())}
- s.app.notification().builder().title("Codex Credits 測試").body("系統通知已啟用")
+ let settings=s.settings.lock().unwrap().clone();if !settings.native_notify_enabled{return Err("請先開啟系統通知".into())}
+ s.app.notification().builder().title(locale::translate("Codex Credits 測試",&settings.language)).body(locale::translate("系統通知已啟用",&settings.language))
   .show().map_err(|e|e.to_string())?;
  Ok("已送出測試通知".into())
 }
@@ -1147,8 +1170,9 @@ pub fn run(){
   app.manage(state.clone());
   #[cfg(desktop)]
   {
-  let show=MenuItem::with_id(app,"show","開啟 Codex Credits",true,None::<&str>)?;
-  let quit=MenuItem::with_id(app,"quit","結束並停止監測",true,None::<&str>)?;
+  let language=state.settings.lock().unwrap().language.clone();
+  let show=MenuItem::with_id(app,"show",locale::translate("開啟 Codex Credits",&language),true,None::<&str>)?;
+  let quit=MenuItem::with_id(app,"quit",locale::translate("結束並停止監測",&language),true,None::<&str>)?;
   let separator=PredefinedMenuItem::separator(app)?;
   let menu=Menu::with_items(app,&[&show,&separator,&quit])?;
   // Match the Android launcher image and the Windows executable/taskbar icon.
@@ -1159,7 +1183,7 @@ pub fn run(){
   if let Some(window)=app.get_webview_window("main"){
    window.set_icon(icon.clone())?;
   }
-  TrayIconBuilder::with_id("quota").icon(tray_status::icon(None,now())).tooltip("Codex Credits · 正在取得用量").show_menu_on_left_click(false).menu(&menu)
+  TrayIconBuilder::with_id("quota").icon(tray_status::icon(None,now())).tooltip(locale::translate("Codex Credits · 正在取得用量",&language)).show_menu_on_left_click(false).menu(&menu)
    .on_tray_icon_event(|tray,event|{
      if let TrayIconEvent::DoubleClick{button:MouseButton::Left,..}=event{
        if let Some(window)=tray.app_handle().get_webview_window("main"){
@@ -1191,7 +1215,7 @@ pub fn run(){
     #[cfg(desktop)]
     if now()%60<2{
       let usage=state.usage.lock().unwrap().clone();
-      tray_status::refresh(&handle,usage.as_ref());
+      tray_status::refresh(&handle,usage.as_ref(),&state.settings.lock().unwrap().language);
     }
     if device_sync::enabled(&state)&&now()-last_sync>=120{
      last_sync=now();let _=device_sync::exchange(&state).await;
@@ -1252,7 +1276,7 @@ pub fn run(){
    let _=(window,event);
  })
  .invoke_handler(tauri::generate_handler![
-  get_snapshot,open_global_reset_source,save_settings,login_with_chatgpt,sign_out,refresh,manual_trigger,
+  get_snapshot,open_global_reset_source,set_ui_language,save_settings,login_with_chatgpt,sign_out,refresh,manual_trigger,
   banked_reset,toggle_banked_armed,ntfy_test,native_notify_test,get_local_state,
   android_platform_status,android_open_system_settings,sync_status,sync_now,sync_configure,sync_disable
  ])

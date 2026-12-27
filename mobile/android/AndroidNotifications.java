@@ -30,8 +30,8 @@ final class AndroidNotifications {
                 context.getSystemService(Context.NOTIFICATION_SERVICE);
         if(manager==null)return;
         NotificationChannel channel=new NotificationChannel(CHANNEL_ID,
-                "Codex Tools 事件通知",NotificationManager.IMPORTANCE_DEFAULT);
-        channel.setDescription("配額觸發、排程結果、Banked Reset 與錯誤事件");
+                UiLocale.text(context,"Codex Credits 事件通知"),NotificationManager.IMPORTANCE_DEFAULT);
+        channel.setDescription(UiLocale.text(context,"配額觸發、排程結果、Banked Reset 與錯誤事件"));
         manager.createNotificationChannel(channel);
     }
 
@@ -48,6 +48,7 @@ final class AndroidNotifications {
         if(!enabled(context)||!permitted(context))return;
         try{
             ensureChannel(context);
+            title=UiLocale.text(context,title);message=UiLocale.text(context,message);
             NotificationManager manager=(NotificationManager)
                     context.getSystemService(Context.NOTIFICATION_SERVICE);
             if(manager==null)return;

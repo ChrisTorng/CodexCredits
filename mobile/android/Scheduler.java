@@ -1943,7 +1943,7 @@ final class Scheduler {
         String u=ntfyUrl(c);
         if(u.isEmpty())return;
         try{
-            new CodexClient(c).sendNtfy(u,title,body);
+            new CodexClient(c).sendNtfy(u,UiLocale.text(c,title),UiLocale.text(c,body));
             prefs(c).edit().putString(KEY_NTFY_LAST,
                     formatTime(System.currentTimeMillis())+" · 已送出").apply();
         }catch(Exception e){

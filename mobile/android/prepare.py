@@ -18,7 +18,7 @@ out=project/"src/main/java/com/christorng/androidcodextools"
 out.mkdir(parents=True,exist_ok=True)
 names=["AlarmReceiver","AlarmWorkService","AndroidNotifications","BackupJobService","BootReceiver",
        "CodexClient","SamplingJobService","ScheduleConfig","ScheduleDelivery","Scheduler",
-       "SecureStore","UsageHistory","DeviceSync","CreditSyncState"]
+       "SecureStore","UsageHistory","DeviceSync","CreditSyncState","UiLocale"]
 for name in names:
     source=android_sources/(name+".java")
     # Apply the display name to the staged copy.
@@ -29,6 +29,9 @@ for name in names:
     (out/(name+".java")).write_text(text,encoding="utf-8")
 (out/"BankedExpiryMonitor.java").write_bytes((android_sources/"BankedExpiryMonitor.java").read_bytes())
 (out/"LegacyBridge.java").write_bytes((android_sources/"LegacyBridge.java").read_bytes())
+assets=project/"src/main/assets"
+assets.mkdir(parents=True,exist_ok=True)
+(assets/"locale-en.json").write_bytes((Path("src")/"locale-en.json").read_bytes())
 # Required: Rust resolves LegacyBridge methods by exact JNI names at runtime.
 (project/"jni-keep.pro").write_bytes((android_sources/"jni-keep.pro").read_bytes())
 activity=next(project.rglob("MainActivity.kt"),None)

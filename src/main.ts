@@ -13,13 +13,14 @@ import {actualFiveHourWindows,observedQuotaWindows,eventConfirmedFiveHourWindows
 import {buildHistoryFeed} from "./history-feed";
 import {globalResetCard,globalQuotaPlan,announcedDeadline,calendarRecentWeeks,calendarResets,type GlobalResetSummary} from "./global-reset-ui";
 import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,bankedCountdown,bankedResetEligibility,bankedQuotaLabel,quotaInteriorTicks,timelineTicks,historyFallbackTicks,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents,weekdayTick,currentFiveHourBand} from "./credit-ui";
+import {text as t,setText,setAttribute,textNode,localizeMarkup,setLocale,resolveLocale,languagePreference,locale,chartLabels,weekday,type Language} from "./locale";
 import "./style.css";
 
 type Mode="off"|"auto"|"custom";
 type MissedPolicy="at_reset"|"next_slot"|"skip_today";
 type Rule={id:string;enabled:boolean;days:boolean[];hour:number;minute:number;auto_count:number;start_kind?:"anchor"|"resume"};
 type Override={enabled:boolean;rules:Rule[];resume_auto_count?:number|null};
-type Settings={mode:Mode;missed_anchor_policy:MissedPolicy;sampling_minutes:number;retention_days:number;rules:Rule[];overrides:Record<string,Override>;ntfy_topic:string;theme:string;native_notify_enabled:boolean};
+type Settings={mode:Mode;missed_anchor_policy:MissedPolicy;sampling_minutes:number;retention_days:number;rules:Rule[];overrides:Record<string,Override>;ntfy_topic:string;theme:string;language?:Language;native_notify_enabled:boolean};
 type Usage={five_hour:number|null;weekly:number|null;five_reset:string|null;weekly_reset:string|null;primary_confirmed:boolean;plan:string;allowed:boolean;limit_reached:boolean;checked_at:string};
 type Credit={id:string;title:string;description:string;expires_at:string};
 type Snapshot={settings:Settings;usage:Usage|null;credits:{count:number;available:Credit[];checked_at?:string|null}|null;global:GlobalResetSummary|null;armed:boolean;ntfy_status:string;next:{at:number;kind:string;reason:string;auto_count:number}|null;projected_busy_until?:number|null;error:string|null;signed_in:boolean;refresh_in_progress?:boolean};
@@ -28,6 +29,9 @@ type Sample={at:string;five_hour:number|null;weekly:number|null;five_reset:strin
 type Event={at:string;kind:string;detail:string};
 const $=(id:string)=>document.getElementById(id)!;
 const app=$("app");
+let language:Language="system";
+try{language=languagePreference(localStorage.getItem("codexcredits-language"));}catch{}
+setLocale(resolveLocale(language,navigator.language),app);
 const appIcon=new URL("../src-tauri/icons/brand.svg",import.meta.url).href;
 const tabIcon=(path:string)=>'<svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+path+'</svg>';
 const icons={
@@ -36,7 +40,7 @@ const icons={
  schedule:tabIcon('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
  settings:tabIcon('<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5" fill="var(--card)"/><circle cx="15" cy="17" r="2.5" fill="var(--card)"/>')
 };
-app.innerHTML=[
+(app.innerHTML=[
 `<header class="app-header"><img class="brand-icon" src="${appIcon}" alt=""><h1>Codex Credits</h1></header>`,
 `<nav class="tabs" aria-label="功能選單" role="tablist"><button class="tab narrow-tab active" data-tab="status" role="tab" aria-controls="page-status">${icons.status}狀態</button><button class="tab narrow-tab" data-tab="history" role="tab" aria-controls="page-history">${icons.history}歷程</button><button class="tab narrow-tab" data-tab="schedule" role="tab" aria-controls="page-schedule">${icons.schedule}排程</button><button class="tab narrow-tab" data-tab="settings" role="tab" aria-controls="page-settings">${icons.settings}設定</button><button class="tab wide-tab active" data-group="usage" role="tab">${icons.status}狀態與歷程</button><button class="tab wide-tab" data-group="planning" role="tab">${icons.schedule}排程與設定</button></nav>`,
 '<div class="content">',
@@ -72,6 +76,7 @@ app.innerHTML=[
 '<div class="setting-row version-row"><label>版本</label><span id="app-version" role="status">讀取中…</span></div>',
 '<div class="button-row"><button class="action" id="login">登入</button><button class="action" id="logout">登出</button></div>',
 '<div class="setting-row"><label for="theme">主題</label><select id="theme"><option value="system">跟隨系統</option><option value="light">淺色</option><option value="dark">深色</option></select></div>',
+'<div class="setting-row"><label for="language">語言</label><select id="language"><option value="system">跟隨系統</option><option value="zh-TW">繁體中文</option><option value="en">English</option></select></div>',
 '<div class="setting-row"><label for="sample">採樣間隔</label><select id="sample"><option value="10">10 分鐘</option><option value="15">15 分鐘</option><option value="30">30 分鐘</option><option value="60">60 分鐘</option></select></div>',
  '<section class="card compact sync-card"><div class="card-title sync-title"><h2>跨裝置同步</h2><button id="sync-toggle" class="small" type="button" aria-expanded="false" aria-controls="sync-details">設定</button></div><p id="sync-status" role="status" aria-live="polite">確認中…</p>',
 '<div id="sync-details" hidden><p class="note" id="sync-counts" hidden></p><p class="note" id="sync-hint">同帳號同步，不同帳號資料分開。先配對已有排程的裝置。</p>',
@@ -94,16 +99,16 @@ app.innerHTML=[
 '<p class="note" id="override-hint" hidden>關閉覆寫＝照每週預設；開啟後可選接續或自訂錨點。</p><div id="day-resume-row" class="day-resume-row" hidden><label><input type="checkbox" id="day-resume"> 首項依 5h 實際重置時間接續</label><label>後續自動 <select id="day-resume-count"></select></label><p id="day-resume-hint" class="note"></p></div><div id="rule-list"></div>',
 '<button class="action" id="rule-add">＋ 新增起始規則</button><button class="action" id="rule-recommended">套用建議：06:00 ＋ 接續 3 次</button>',
 '<div class="dialog-footer"><button id="rule-cancel">取消</button><button class="primary" id="rule-save">儲存</button></div></dialog>'
-].join("");
+].join(""),localizeMarkup(app));
 const androidRuntime=/Android/i.test(navigator.userAgent);
 let checkAlarmPolicy:()=>Promise<void>=async()=>{};
 if(androidRuntime){
   const policy=document.createElement("section");
   policy.className="card compact";
-  policy.innerHTML='<h2>Android 背景排程</h2><p id="android-policy-status" role="status">正在確認系統設定…</p>'+
+  (policy.innerHTML='<h2>Android 背景排程</h2><p id="android-policy-status" role="status">正在確認系統設定…</p>'+
    '<div class="button-row"><button id="android-exact" hidden>精準鬧鐘</button><button id="android-battery" hidden>電池最佳化</button></div>'+
    '<div class="button-row"><button id="android-app">應用程式設定</button><button id="android-recheck">重新檢查</button></div>'+
-   '<p class="note">若需準時排程，請允許精準鬧鐘及背景執行。這裡使用 Android 標準系統 API 與設定頁。部分裝置另有背景限制或自動啟動設定，請依裝置提供的選項允許。強制停止後須重新開啟 App。設定不代表系統一定會準時喚醒。</p>';
+   '<p class="note">若需準時排程，請允許精準鬧鐘及背景執行。這裡使用 Android 標準系統 API 與設定頁。部分裝置另有背景限制或自動啟動設定，請依裝置提供的選項允許。強制停止後須重新開啟 App。設定不代表系統一定會準時喚醒。</p>',localizeMarkup(policy));
   document.querySelector("#page-settings")?.append(policy);
   checkAlarmPolicy=async()=>{
     try{
@@ -120,11 +125,11 @@ if(androidRuntime){
        "最近背景採樣嘗試："+fmt(v.last_sampling_ms),
        "採樣 Job："+(v.sampling_job_pending?"已排入":"未排入")+" · 保底 Job："+(v.backup_job_pending?"已排入":"未排入")
       ];
-      $("android-policy-status").textContent=lines.join("\n");
+      setText($("android-policy-status"),lines.join("\n"));
       $("android-exact").hidden=!v.exact_alarm_supported||v.exact_alarm;
       $("android-battery").hidden=v.battery_exempt;
     }catch{
-      $("android-policy-status").textContent="無法讀取 Android 系統狀態，請重新檢查或開啟應用程式設定。";
+      setText($("android-policy-status"),"無法讀取 Android 系統狀態，請重新檢查或開啟應用程式設定。");
     }
   };
   for(const kind of ["exact","battery","app"]){
@@ -150,14 +155,14 @@ const syncCode=$("sync-code") as HTMLInputElement;
 const syncHistory=$("sync-history") as HTMLInputElement;
 function showVersion(version:unknown){
  if(typeof version==="string"&&/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)){
-  $("app-version").textContent="v"+version;return true;
+  setText($("app-version"),"v"+version);return true;
  }
  return false;
 }
 async function loadVersion(){
  try{runtimeVersion=showVersion(await getVersion());}catch{/* fallback to native sync status version */}
  if(!runtimeVersion){
-  if(!showVersion(syncStatus?.version))$("app-version").textContent="無法讀取";
+  if(!showVersion(syncStatus?.version))setText($("app-version"),"無法讀取");
  }
 }
 function syncLeaseCurrent(s:SyncStatus|null){
@@ -197,21 +202,21 @@ function renderSync(){
  if(s?.enabled&&s.paired&&!(current&&s.history_complete===true))details.push("同步 "+(s.updated_at?fdate(new Date(s.updated_at*1000).toISOString()):"尚無紀錄"));
  if(!signed)details.push("請先登入 ChatGPT");
  const summary=details.join(" · ");
- $("sync-status").textContent=summary;
+ setText($("sync-status"),summary);
  const updating=refreshing||!!snapshot?.refresh_in_progress;
- $("home-sync-status").textContent=updating?
-  (current?"主控："+platform(s?.leader??null)+" · ":"")+"更新中…":summary;
+ setText($("home-sync-status"),updating?
+  (current?"主控："+platform(s?.leader??null)+" · ":"")+"更新中…":summary);
  $("home-sync-status").dataset.quality=quality;
  $("sync-status").dataset.quality=quality;
  // Keep the two main screens compact; transfer counts are in expanded details.
  const count=$("sync-counts");
- count.textContent=s?.enabled&&s.paired&&(s.uploaded!=null||s.downloaded!=null)?
-  "本次傳送 "+(s.uploaded??0)+" 筆 · 接收 "+(s.downloaded??0)+" 筆":"";
+ setText(count,s?.enabled&&s.paired&&(s.uploaded!=null||s.downloaded!=null)?
+  "本次傳送 "+(s.uploaded??0)+" 筆 · 接收 "+(s.downloaded??0)+" 筆":"");
  count.hidden=!count.textContent;
  const expanded=syncExpanded??(!!s&&!paired&&signed);
  $("sync-details").hidden=!expanded;
  $("sync-toggle").setAttribute("aria-expanded",String(expanded));
- $("sync-toggle").textContent=expanded?"收合":"設定";
+ setText($("sync-toggle"),expanded?"收合":"設定");
  $("sync-hint").hidden=paired;
  $("sync-code").hidden=paired;
  document.querySelector<HTMLElement>('label[for="sync-code"]')!.hidden=paired;
@@ -220,20 +225,20 @@ function renderSync(){
  $("sync-disable").hidden=!s?.enabled;
  const planEditable=syncPlanEditable();
  $("sync-plan-note").hidden=planEditable;
- $("sync-plan-note").textContent=planEditable?"":"本機目前為備援，排程設定請在主要裝置（"+platform(s?.leader??null)+"）調整。";
+ setText($("sync-plan-note"),planEditable?"":"本機目前為備援，排程設定請在主要裝置（"+platform(s?.leader??null)+"）調整。");
  for(const id of ["mode","apply-mode","missed-policy","weekly-edit","today-edit","tomorrow-edit","rule-save"]){
   ($(id) as HTMLButtonElement|HTMLSelectElement).disabled=!planEditable;
  }
  // Never display raw IPC errors; a transport error could include a private credential.
  $("sync-feedback").hidden=!syncMessage;
- $("sync-feedback").textContent=syncMessage;
+ setText($("sync-feedback"),syncMessage);
  syncEndpoint.disabled=syncBusy||!signed||paired||!available;
  syncCode.disabled=syncEndpoint.disabled;
  syncHistory.disabled=syncEndpoint.disabled;
  ($("sync-pair") as HTMLButtonElement).disabled=syncEndpoint.disabled;
  ($("sync-disable") as HTMLButtonElement).disabled=syncBusy||!s?.enabled;
  ($("sync-recheck") as HTMLButtonElement).disabled=syncBusy||syncLoading;
- $("sync-pair").textContent=syncBusy?"處理中…":"配對";
+ setText($("sync-pair"),syncBusy?"處理中…":"配對");
  if(s&&!runtimeVersion)showVersion(s.version);
  if(s?.endpoint&&document.activeElement!==syncEndpoint&&(!syncEndpoint.value||paired))syncEndpoint.value=s.endpoint;
 }
@@ -308,7 +313,7 @@ $("sync-recheck").onclick=()=>{syncMessage="";void refreshSyncStatus(true).final
 };
 $("sync-disable").onclick=async()=>{
  if(syncBusy||!syncStatus?.enabled)return;
- if(!confirm("停用本機跨裝置同步？不會刪除本機歷程或變更既有排程設定。"))return;
+ if(!confirm(t("停用本機跨裝置同步？不會刪除本機歷程或變更既有排程設定。")))return;
  syncMessage="";syncBusy=true;syncRevision++;renderSync();
  try{
   syncStatus=await invoke<SyncStatus>("sync_disable");
@@ -391,7 +396,7 @@ function syncHistoryDays(reloadDays=false){
   historyDays=days;
   $("history-days").replaceChildren(...days.map(day=>{
    const el=document.createElement("div");el.id="history-day-"+day;el.className="history-chart";
-   el.dataset.day=day;el.setAttribute("aria-label",day+" 用量圖表");
+   el.dataset.day=day;setAttribute(el,"aria-label",day+" 用量圖表");
    const plot=document.createElement("div");plot.id=el.id+"-plot";plot.className="history-plot";
    const readout=document.createElement("div");readout.id=el.id+"-readout";readout.className="chart-readout";
    el.append(plot,readout);return el;
@@ -447,11 +452,12 @@ const resizeVisibleCharts=()=>{
 const safeRemaining=(used:number|null|undefined)=>used==null?null:Math.max(0,Math.min(100,100-used));
 const percent=(used:number|null|undefined)=>{const n=safeRemaining(used);return n==null?"—":Math.round(n)+"% 剩餘"};
 const fdate=compactLocalDateTime;
+const localizedWeekday=(time:number,edge=false)=>locale()==="en"?weekday(new Date(time).getDay())+(edge?weekdayTick(time,true).slice(1):""):weekdayTick(time,edge);
 const ftime=(s:string|null|undefined)=>s?new Date(s).toLocaleTimeString("zh-TW",{hour:"2-digit",minute:"2-digit",hour12:false}):"—";
 const today=(offset=0)=>{const d=new Date();d.setDate(d.getDate()+offset);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,"0"),String(d.getDate()).padStart(2,"0")].join("-")};
 const hhmm=(r:Rule)=>String(r.hour).padStart(2,"0")+":"+String(r.minute).padStart(2,"0");
 const ruleLabel=(r:Rule,weekly:boolean)=>{
- const days=["一","二","三","四","五","六","日"].filter((_,i)=>r.days[i]).join(" ");
+ const days=Array.from({length:7},(_,i)=>weekday((i+1)%7)).filter((_,i)=>r.days[i]).join(" ");
  if(r.start_kind==="resume")return (weekly?(days||"未選")+"\n":"")+"持續接續（依實際 5h 重置）";
  const base=hhmm(r);
  let continuation="";
@@ -475,10 +481,10 @@ const closeToast=()=>{
 };
 const toast=(message:string)=>{
  closeToast();
- $("toast-message").textContent=message;
+ setText($("toast-message"),message);
  $("toast").hidden=false;
  // Keep warnings a little longer but never cover the page indefinitely.
- const duration=/失敗|錯誤|401|無法|權限|逾期|不允許/i.test(message)?8000:4000;
+ const duration=/失敗|錯誤|401|無法|權限|逾期|不允許|failed|error|denied/i.test(message)?8000:4000;
  toastTimer=setTimeout(closeToast,duration);
 };
 $("toast-close").onclick=closeToast;
@@ -663,11 +669,11 @@ function updateChartReadout(id:string,target:number){
  if(deadline!==null&&deadline>=data.start&&deadline<=data.end)markers.push({at:deadline,label:"Global 公告期限",kind:"global"});
  const near=markers.filter(m=>Math.abs(m.at-target)<=(data.end-data.start)*8/Math.max(1,chart.getWidth()));
  for(const m of near)parts.push(m.label+" "+compactLocalDateTime(new Date(m.at).toISOString()));
- el.textContent=parts.join(" · ");el.title=el.textContent;
+ setText(el,parts.join(" · "));setAttribute(el,"title",parts.join(" · "));
 }
 function clearChartReadout(id:string){
  delete chartSelection[id];
- const el=document.getElementById(id+"-readout");if(el){el.textContent=el.dataset.defaultReadout??"";el.title=el.textContent;}
+ const el=document.getElementById(id+"-readout");if(el){setText(el,el.dataset.defaultReadout??"");setAttribute(el,"title",el.dataset.defaultReadout??"");}
 }
 const coarsePointer=matchMedia("(pointer: coarse)");
 const readoutBound=new WeakSet<echarts.ECharts>();
@@ -760,15 +766,15 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
  const tickLabels=quotaInteriorTicks(ticks,start,end,chart.getWidth(),weekly).filter(t=>!plan||(end-t)/(end-start)*chart.getWidth()>78).map(t=>({
   type:"text",silent:true,bottom:weekly?11:0,
   left:Math.max(3,Math.min(chart.getWidth()-38,5+(chart.getWidth()-10)*(t-start)/(end-start)-(weekly?11:9))),
-  style:{text:weekly?weekdayTick(t):
+  style:{text:weekly?localizedWeekday(t):
     clockLabel(t),
    fill:p.text,fontSize:9}
  }));
  const boundary=(time:number,right:boolean)=>({
   type:"text",bottom:0,...(right?{right:0}:{left:0}),
-  silent:true,style:{text:plan&&right?"G 期限\n"+compactLocalDateTime(new Date(time).toISOString()):weekly?weekdayTick(time,true):clockLabel(time),fill:plan&&right?color:p.text,fontSize:10,lineHeight:11}
+  silent:true,style:{text:plan&&right?"G 期限\n"+compactLocalDateTime(new Date(time).toISOString()):weekly?localizedWeekday(time,true):clockLabel(time),fill:plan&&right?color:p.text,fontSize:10,lineHeight:11}
  });
- chart.setOption({
+ chart.setOption(chartLabels({
   backgroundColor:"transparent",animation:false,
   grid:{left:5,right:5,top:6,bottom:weekly?29:20,containLabel:false},
   xAxis:{type:"time",min:hasTimeline?start:undefined,max:hasTimeline?end:undefined,
@@ -791,10 +797,10 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
     (now-Date.parse(snapshot.usage.checked_at)>15*60000)?"等待更新狀態…":
     weekly?"未啟動":"尚未啟動 · 等待觸發",fill:p.text,fontSize:11}
   }]
- },true);
+ }),true);
  const readout=$(id+"-readout");
  readout.dataset.defaultReadout=plan?"期限目標剩 "+Number(plan.target.toFixed(1))+"%（估）":band?"藍區：目前 5h":"";
- if(chartSelection[id]==null)readout.textContent=readout.dataset.defaultReadout;
+ if(chartSelection[id]==null)setText(readout,readout.dataset.defaultReadout);
  bindChartReadout(id,chart,{start,end,series:[{label:"實際",points:valid?actual:[],ideals:ideal.slice(0,-1).map((point,i)=>[point,ideal[i+1]])}],ideal});
 }
 function paintHistory(id:string,dateKey:string){
@@ -827,7 +833,7 @@ function paintHistory(id:string,dateKey:string){
   lineStyle:{color:palette[1][1],type:"dashed",width:1.2,opacity:.85},
   tooltip:{show:false}
  }));
- chart.setOption({
+ chart.setOption(chartLabels({
   animation:false,backgroundColor:"transparent",graphic:graphics,
   title:{text:(dateKey===today()?"今天 ":dateKey===today(-1)?"昨天 ":"")+(day.getMonth()+1)+"/"+day.getDate(),left:8,top:5,textStyle:{fontSize:12,color:p.text}},
   legend:{data:palette.map(x=>x[0]),top:2,right:8,textStyle:{fontSize:10,color:p.text},itemWidth:12,itemHeight:3,icon:"rect"},
@@ -855,7 +861,7 @@ function paintHistory(id:string,dateKey:string){
    {name:"週用量",type:"line",data:lines.weekly,showSymbol:false,connectNulls:false,
     lineStyle:{color:palette[1][1],width:2},itemStyle:{color:palette[1][1]}}
   ]
- },true);
+ }),true);
  bindChartReadout(id,chart,{start,end,series:[{label:"5h",points:lines.active,ideals:windows.map(w=>idealSegment(w,start,end))},{label:"未確認",points:lines.idle},{label:"週",points:lines.weekly,ideals:weeklyWindows.map(w=>idealQuotaSegment(w,start,Math.min(end,now),7*24*3600000))}]});
 }
 function drawPage(name:string){
@@ -882,30 +888,31 @@ function renderGlobalCalendar(global:GlobalResetSummary|null){
  if($("reset-calendar").hidden)return;
  const now=Date.now(),resets=calendarResets(global,now);
  const days=calendarRecentWeeks(global,now);
- const signature=JSON.stringify([days[0].at,calendarSelection,new Date(now).toDateString(),resets]);
+ const signature=JSON.stringify([locale(),days[0].at,calendarSelection,new Date(now).toDateString(),resets]);
  if(signature===calendarSignature)return;
  calendarSignature=signature;
  const grid=$("calendar-grid");grid.replaceChildren();
- for(const name of "日一二三四五六"){const h=document.createElement("span");h.className="calendar-weekday";h.textContent=name;grid.append(h);}
+ for(const name of Array.from({length:7},(_,i)=>weekday(i))){const h=document.createElement("span");h.className="calendar-weekday";setText(h,name);grid.append(h);}
  const detail=(r:{at:number;kind:"observed"|"announced"})=>
   (r.kind==="observed"?"已重置 ":"公告最遲 ")+compactLocalDateTime(new Date(r.at).toISOString());
  for(const d of days){
   const el=document.createElement(d.resets.length?"button":"span");el.className="calendar-day";
-  el.textContent=(d.day===1||d===days[0]?(new Date(d.at).getMonth()+1)+"/":"")+String(d.day);el.classList.toggle("calendar-today",new Date(d.at).toDateString()===new Date(now).toDateString());
+  setText(el,(d.day===1||d===days[0]?(new Date(d.at).getMonth()+1)+"/":"")+String(d.day));el.classList.toggle("calendar-today",new Date(d.at).toDateString()===new Date(now).toDateString());
   if(d.resets.length){
    const observed=d.resets.some(r=>r.kind==="observed"),announced=d.resets.some(r=>r.kind==="announced");
    el.classList.toggle("observed-reset",observed);el.classList.toggle("announced-reset",announced);
    el.classList.toggle("calendar-selected",calendarSelection===d.at);
-   el.title=d.resets.map(detail).join(" · ");el.setAttribute("aria-label",el.title);
+   setAttribute(el,"title",d.resets.map(detail).join(" · "));setAttribute(el,"aria-label",d.resets.map(detail).join(" · "));
    el.onclick=()=>{calendarSelection=d.at;renderGlobalCalendar(global);};
   }
   grid.append(el);
  }
  const chosen=days.find(d=>d.at===calendarSelection);
- $("calendar-detail").textContent=chosen?.resets.map(detail).join(" · ")||"點選有標記的日期查看時間";
+ setText($("calendar-detail"),chosen?.resets.map(detail).join(" · ")||"點選有標記的日期查看時間");
 }
 let requestedLoginPage=false;
 function render(){
+ if(snapshot)applyLanguage(snapshot.settings.language??"system");
  renderSync();
  if(!snapshot)return;
  const s=snapshot,u=s.usage,mode=s.settings.mode;
@@ -915,30 +922,30 @@ function render(){
  const updating=refreshing||!!s.refresh_in_progress;
  const account=$("account");
  account.hidden=s.signed_in&&!authInvalid&&!s.error;
- account.textContent=!s.signed_in?"請前往設定登入":authInvalid?"登入已失效，請重新登入":
-  s.error?"更新失敗，保留上次採樣":"";
+ setText(account,!s.signed_in?"請前往設定登入":authInvalid?"登入已失效，請重新登入":
+  s.error?"更新失敗，保留上次採樣":"");
  ($("check") as HTMLButtonElement).disabled=updating||!s.signed_in;
- $("primary-percent").textContent=percent(u?.five_hour);
- $("weekly-percent").textContent=percent(u?.weekly);
- $("primary-deviation").textContent=deviationLabel(quotaDeviation(u?.five_hour,u?.checked_at,u?.five_reset,FIVE_HOUR_MS,!!u?.primary_confirmed));
+ setText($("primary-percent"),percent(u?.five_hour));
+ setText($("weekly-percent"),percent(u?.weekly));
+ setText($("primary-deviation"),deviationLabel(quotaDeviation(u?.five_hour,u?.checked_at,u?.five_reset,FIVE_HOUR_MS,!!u?.primary_confirmed)));
  const globalPlan=globalQuotaPlan(s.global,u?.weekly_reset,u?.weekly,Date.now(),u?{used:u.five_hour,reset:u.five_reset,confirmed:u.primary_confirmed}:undefined);
- $("weekly-title").textContent=globalPlan?"Global Reset":"週用量";
+ setText($("weekly-title"),globalPlan?"Global Reset":"週用量");
  document.querySelector(".weekly-quota")?.classList.toggle("global-target",!!globalPlan);
- $("weekly-deviation").textContent=globalPlan?"":deviationLabel(quotaDeviation(u?.weekly,u?.checked_at,u?.weekly_reset,7*24*3600000,true));
- $("status-next").textContent=mode==="off"?"已關閉 · 尚未排程":
-   (mode==="auto"?"Reset 後自動 · ":"錨點＋接續 · ")+(s.next?fdate(new Date(s.next.at*1000).toISOString())+" · "+s.next.reason:"尚未排程");
+ setText($("weekly-deviation"),globalPlan?"":deviationLabel(quotaDeviation(u?.weekly,u?.checked_at,u?.weekly_reset,7*24*3600000,true)));
+ setText($("status-next"),mode==="off"?"已關閉 · 尚未排程":
+   (mode==="auto"?"Reset 後自動 · ":"錨點＋接續 · ")+(s.next?fdate(new Date(s.next.at*1000).toISOString())+" · "+s.next.reason:"尚未排程"));
  const confirmed=!!u?.primary_confirmed&&!!u.five_reset&&new Date(u.five_reset).getTime()>Date.now();
  const checkedAt=u?.checked_at?Date.parse(u.checked_at):0;
  const stale=!Number.isFinite(checkedAt)||checkedAt<=0||Date.now()-checkedAt>15*60000;
- $("trigger-preview").textContent=!s.signed_in?"請先登入":
+ setText($("trigger-preview"),!s.signed_in?"請先登入":
    stale?(u?.checked_at?"上次採樣 "+fdate(u.checked_at)+" · 請更新狀態":"尚無最新用量 · 請更新狀態"):
    confirmed?"5h 視窗已確認啟動 · 下次可開始："+fdate(u?.five_reset):
-   "5h 尚未確認啟動 · 可立即開始（目前重置時間可能只是預估）";
+   "5h 尚未確認啟動 · 可立即開始（目前重置時間可能只是預估）");
  ($("trigger") as HTMLButtonElement).disabled=!s.signed_in||stale||confirmed||!u?.allowed||u?.weekly===100;
  const credits=s.credits;const active=activeCreditsByExpiry(credits?.available??[]);const available=active.length;
  const banked=bankedResetEligibility(u);
- $("reset-title").textContent="Banked Reset ×"+available+(s.armed?" · 待命":"");
- $("reset-action").textContent=s.signed_in&&!stale&&banked.eligible?"使用 Banked Reset":"管理 Banked Reset";
+ setText($("reset-title"),"Banked Reset ×"+available+(s.armed?" · 待命":""));
+ setText($("reset-action"),s.signed_in&&!stale&&banked.eligible?"使用 Banked Reset":"管理 Banked Reset");
  ($("reset-action") as HTMLButtonElement).hidden=available<=0&&!s.armed;
  const bankedNote=stale?"用量尚未更新，立即使用前須取得最新用量":
   !banked.known?"目前缺少可核對的用量資料":
@@ -946,54 +953,55 @@ function render(){
  const emptyBanked=available===0&&!s.armed;
  $("banked-card").classList.toggle("banked-empty",emptyBanked);
  $("reset-expiry").hidden=emptyBanked;
- $("reset-expiry").textContent=(s.armed?"用盡後自動重置\n":"")+
+ setText($("reset-expiry"),(s.armed?"用盡後自動重置\n":"")+
   (active.length?active.map((c,i)=>(i+1)+". 到期 "+fdate(c.expires_at)+" · 剩 "+bankedCountdown(c.expires_at)).join("\n"):
-   "目前沒有有效的 Banked Reset")+(available&&bankedNote?"\n"+bankedNote:"");
+   "目前沒有有效的 Banked Reset")+(available&&bankedNote?"\n"+bankedNote:""));
  const global=s.global;
  const globalCard=globalResetCard(global);
- $("global-reset").textContent=globalCard.last;
- $("global-reset-source").textContent=globalCard.announcement;
+ setText($("global-reset"),globalCard.last);
+ setText($("global-reset-source"),globalCard.announcement);
  $("global-reset-source").hidden=!globalCard.announcement;
- $("global-countdown").textContent=globalCard.countdown;
+ setText($("global-countdown"),globalCard.countdown);
  $("global-countdown").hidden=!globalCard.countdown;
  renderGlobalCalendar(global);
  ($("mode") as HTMLSelectElement).value=mode;
  const policy=s.settings.missed_anchor_policy??"next_slot";
  ($("missed-policy") as HTMLSelectElement).value=policy;
  $("missed-policy-block").hidden=mode!=="custom";
- $("missed-policy-hint").textContent=policy==="at_reset"
+ setText($("missed-policy-hint"),policy==="at_reset"
   ?"錨點若已被其他有效 5h 視窗占用，等該視窗重置後立即補啟動，接著依實際 5h 重置時間繼續接續。":
   policy==="next_slot"
    ?"錨點失敗時保留今天排程：例如 06:00 失敗，11:00 補開始，之後在 16:00、21:00 依實際重置時間接續。若 11:00 仍有有效視窗，先等它結束。"
-   :"錨點失敗時取消該次錨點當日的所有後續接續，等下一個錨點再開始。";
- $("alarm").textContent=s.next?fdate(new Date(s.next.at*1000).toISOString())+" · "+s.next.reason:"尚未排程";
- $("schedule-preview").textContent=mode==="off"?"排程已關閉":mode==="auto"?"下一次以目前用量重置時間為基準":
+   :"錨點失敗時取消該次錨點當日的所有後續接續，等下一個錨點再開始。");
+ setText($("alarm"),s.next?fdate(new Date(s.next.at*1000).toISOString())+" · "+s.next.reason:"尚未排程");
+ setText($("schedule-preview"),mode==="off"?"排程已關閉":mode==="auto"?"下一次以目前用量重置時間為基準":
   s.next?.kind==="recovery"?"今日補接續："+fdate(new Date(s.next.at*1000).toISOString())+" · 後續自動 "+s.next.auto_count+" 次":
   s.next?.kind==="chain"?"依實際重置時間接續："+fdate(new Date(s.next.at*1000).toISOString()):
    s.next?.kind==="resume"?"首次接續："+fdate(new Date(s.next.at*1000).toISOString())+" · 後續 "+s.next.auto_count+" 次":
-   "下一錨點："+(s.next?fdate(new Date(s.next.at*1000).toISOString()):"尚未排程");
- $("weekly-summary").textContent=s.settings.rules.filter(r=>r.enabled).map(r=>ruleLabel(r,true)).join("\n")||"沒有錨點";
+   "下一錨點："+(s.next?fdate(new Date(s.next.at*1000).toISOString()):"尚未排程"));
+ setText($("weekly-summary"),s.settings.rules.filter(r=>r.enabled).map(r=>ruleLabel(r,true)).join("\n")||"沒有錨點");
  for(const [key,date,output] of [["today",today(0),"today-summary"],["tomorrow",today(1),"tomorrow-summary"]] as const){
   const over=s.settings.overrides[date];
-   $(output).textContent=over?.enabled?
+   setText($(output),over?.enabled?
     [over.resume_auto_count!=null?"首次接續（依實際 5h 重置）＋後續 "+over.resume_auto_count+" 次":"",
      ...over.rules.filter(r=>r.enabled).map(r=>ruleLabel(r,false))]
-      .filter(Boolean).join("\n")||"覆寫：當天不觸發":"使用每週預設";
+      .filter(Boolean).join("\n")||"覆寫：當天不觸發":"使用每週預設");
  }
- $("settings-account").textContent=loginInProgress?"請在系統瀏覽器完成 ChatGPT 登入與授權，再返回此 App（最長 5 分鐘）。":
+ setText($("settings-account"),loginInProgress?"請在系統瀏覽器完成 ChatGPT 登入與授權，再返回此 App（最長 5 分鐘）。":
    loginFailure?"登入未完成："+loginFailure+"\n可按「重新登入」再試一次。":
-   s.signed_in?(authInvalid?"登入已失效，請重新登入":"已登入 · "+(u?.plan??"—")+(u?.checked_at?"\n上次採樣 "+fdate(u.checked_at):"")):"尚未登入 · 使用 ChatGPT 帳號授權後即可取得用量。";
+   s.signed_in?(authInvalid?"登入已失效，請重新登入":"已登入 · "+(u?.plan??"—")+(u?.checked_at?"\n上次採樣 "+fdate(u.checked_at):"")):"尚未登入 · 使用 ChatGPT 帳號授權後即可取得用量。");
  ($("login") as HTMLButtonElement).disabled=loginInProgress;
- $("login").textContent=loginInProgress?"等待登入…":(authInvalid||loginFailure)?"重新登入":s.signed_in?"重新登入":"登入 ChatGPT";
+ setText($("login"),loginInProgress?"等待登入…":(authInvalid||loginFailure)?"重新登入":s.signed_in?"重新登入":"登入 ChatGPT");
  ($("logout") as HTMLButtonElement).hidden=!s.signed_in;
  ($("logout") as HTMLButtonElement).disabled=loginInProgress;
  ($("sample") as HTMLSelectElement).value=String(s.settings.sampling_minutes);
  ($("theme") as HTMLSelectElement).value=s.settings.theme;
+ ($("language") as HTMLSelectElement).value=language;
  ($("native-toggle") as HTMLInputElement).checked=s.settings.native_notify_enabled;
  renderNotificationStatus();
  const topic=$("ntfy") as HTMLInputElement;
  if(document.activeElement!==topic){topic.value=s.settings.ntfy_topic;}
- $("ntfy-status").textContent=s.settings.ntfy_topic?(s.ntfy_status||"尚未測試"):"未設定";
+ setText($("ntfy-status"),s.settings.ntfy_topic?(s.ntfy_status||"尚未測試"):"未設定");
  ($("ntfy-test") as HTMLButtonElement).disabled=!s.settings.ntfy_topic;
  ($("ntfy-copy") as HTMLButtonElement).disabled=!topic.value;
  if(theme!==s.settings.theme){applyTheme(s.settings.theme);}
@@ -1009,25 +1017,25 @@ function renderEvents(){
  const append=(item:{at:string;kind:"event"|"sample";detail:string})=>{
   const line=document.createElement("div");
   line.className="event-item";
-  line.textContent=fdate(item.at)+" · "+item.detail;
+  setText(line,fdate(item.at)+" · "+item.detail);
   box.append(line);
  };
  const summary=document.createElement("div");
  summary.className="event-item";
- summary.textContent=feed.latest?
+ setText(summary,feed.latest?
   "最近採樣 "+fdate(feed.latest.at)+" · 5h "+percent(feed.latest.five_hour)+" · 週 "+percent(feed.latest.weekly):
-  "尚無用量採樣";
+  "尚無用量採樣");
  box.append(summary);
  for(const item of feed.recent)append(item);
  if(!feed.recent.length){
   const note=document.createElement("div");note.className="event-item";
-  note.textContent="近 48 小時沒有重大事件或明顯用量變化";
+  setText(note,"近 48 小時沒有重大事件或明顯用量變化");
   box.append(note);
  }
  const toggle=(label:string,active:boolean,callback:()=>void)=>{
   const button=document.createElement("button");
   button.type="button";button.className="history-toggle";
-  button.textContent=(active?"收起":"顯示")+label;
+  setText(button,(active?"收起":"顯示")+label);
   button.onclick=()=>{
    const scroll=box.scrollTop;callback();renderEvents();box.scrollTop=scroll;
   };
@@ -1090,7 +1098,7 @@ window.addEventListener("focus",foregroundUpdate);
 $("check").onclick=refresh;
 $("open-global-reset-source").onclick=async()=>{try{await call("open_global_reset_source");}catch{toast("無法開啟 codex-reset.com");}};
 $("trigger").onclick=async()=>{
- if(!confirm("將發送最小 Codex 請求，嘗試開始新的 5h 視窗；若已有有效視窗，不會重新開始，且可能消耗用量。確定送出？"))return;
+ if(!confirm(t("將發送最小 Codex 請求，嘗試開始新的 5h 視窗；若已有有效視窗，不會重新開始，且可能消耗用量。確定送出？")))return;
  const button=$("trigger") as HTMLButtonElement;
  button.disabled=true;
  try{
@@ -1111,7 +1119,7 @@ $("reset-action").onclick=()=>{
  const checkedAt=s.usage?.checked_at?Date.parse(s.usage.checked_at):0;
  const fresh=Number.isFinite(checkedAt)&&checkedAt>0&&Date.now()-checkedAt<=15*60000;
  const canRedeem=!!credit&&s.signed_in&&fresh&&eligibility.eligible;
- $("reset-dialog-title").textContent="使用 Banked Reset（一次一張）";
+ setText($("reset-dialog-title"),"使用 Banked Reset（一次一張）");
  const quotaText="目前額度：5h 剩餘 "+bankedQuotaLabel(eligibility.fiveRemaining)+
   "，每週剩餘 "+bankedQuotaLabel(eligibility.weeklyRemaining)+"。";
  const effects="使用後，符合方案範圍的已用額度會補回 100%；尚未使用的剩餘額度不會疊加。" +
@@ -1119,13 +1127,13 @@ $("reset-action").onclick=()=>{
  const reason=!fresh?"目前顯示的是舊資料，請先更新狀態。":
   !eligibility.known?"尚未取得有效用量，請先更新狀態。":
   !eligibility.eligible?"目前無須重置：OpenAI 要求至少一項適用額度剩餘低於 80%。Banked Reset 不會因此被扣除。":"符合官方手動重置條件。";
- $("reset-dialog-desc").textContent="每次只使用最早到期的一張 Banked Reset。\n"+
+ setText($("reset-dialog-desc"),"每次只使用最早到期的一張 Banked Reset。\n"+
   quotaText+"\n"+effects+"\n"+reason+
   (eligibility.fiveCovered?"":"\n目前方案只涵蓋每週額度。")+
-  (credit?"\n本次使用：到期 "+fdate(credit.expires_at)+" · 剩 "+bankedCountdown(credit.expires_at):"\n目前沒有有效的 Banked Reset");
- $("reset-arm").textContent=s.armed?"取消待命":"用盡後自動使用一次";
+  (credit?"\n本次使用：到期 "+fdate(credit.expires_at)+" · 剩 "+bankedCountdown(credit.expires_at):"\n目前沒有有效的 Banked Reset"));
+ setText($("reset-arm"),s.armed?"取消待命":"用盡後自動使用一次");
  ($("reset-arm") as HTMLButtonElement).disabled=(!s.armed&&!credit)||!syncPlanEditable();
- $("reset-arm").title=syncPlanEditable()?"":"請在主要裝置調整自動重置設定";
+ setAttribute($("reset-arm"),"title",syncPlanEditable()?"":"請在主要裝置調整自動重置設定");
  ($("reset-exhausted") as HTMLButtonElement).disabled=!canRedeem||!(s.usage?.five_hour===100||s.usage?.weekly===100||s.usage?.limit_reached);
  ($("reset-now") as HTMLButtonElement).disabled=!canRedeem;
  ($("reset-dialog") as HTMLDialogElement).showModal();
@@ -1148,7 +1156,7 @@ for(const [id,partial] of [["reset-exhausted",false],["reset-now",true]] as cons
    "目前：5h 尚餘 "+bankedQuotaLabel(status.fiveRemaining)+"、每週尚餘 "+bankedQuotaLabel(status.weeklyRemaining)+"。\n"+
    "未用完的額度不會累加；重置可能使目前週期提前結束，並改變下次自動重置時間。此操作無法復原。\n"+
    (partial?"確認現在使用？":"確認立即重置已用盡的用量？");
-  if(!confirm(warning))return;
+  if(!confirm(t(warning)))return;
   try{await call("banked_reset",{allowPartial:partial,creditId:credit.id});($("reset-dialog") as HTMLDialogElement).close();toast("Banked Reset 已執行");await refresh();}
   catch(e){toast("Banked Reset 未完成："+String(e));}
  };
@@ -1156,7 +1164,7 @@ for(const [id,partial] of [["reset-exhausted",false],["reset-now",true]] as cons
 $("apply-mode").onclick=async()=>{
  if(!snapshot)return;
  const mode=($("mode") as HTMLSelectElement).value as Mode;
- if(mode!=="off"&&!confirm("啟用自動排程後，會依設定自動發送消耗用量的請求。確定啟用？"))return;
+ if(mode!=="off"&&!confirm(t("啟用自動排程後，會依設定自動發送消耗用量的請求。確定啟用？")))return;
  try{await call("save_settings",{settings:{...snapshot.settings,mode}});toast("排程模式已更新");await load();}
  catch(e){toast(String(e));}
 };
@@ -1165,6 +1173,19 @@ async function settingsPatch(patch:Partial<Settings>){
  try{snapshot=await call<Snapshot>("save_settings",{settings:{...snapshot.settings,...patch}});render();}
  catch(e){toast(String(e));}
 }
+function applyLanguage(value:unknown){
+ const next=languagePreference(value),resolved=resolveLocale(next,navigator.language);
+ language=next;
+ try{localStorage.setItem("codexcredits-language",next);}catch{}
+ if(locale()!==resolved){setLocale(resolved,app);if(snapshot){draw();renderEvents();renderGlobalCalendar(snapshot.global);}}
+}
+window.addEventListener("languagechange",()=>{if(language==="system"){applyLanguage(language);render();}});
+$("language").onchange=async()=>{
+ const next=languagePreference(($("language") as HTMLSelectElement).value);
+ if(!snapshot)return;
+ try{snapshot=await call<Snapshot>("set_ui_language",{language:next});render();}
+ catch(e){render();toast(String(e));}
+};
 $("theme").onchange=()=>{void settingsPatch({theme:($("theme") as HTMLSelectElement).value});};
 $("missed-policy").onchange=()=>{
  void settingsPatch({missed_anchor_policy:($("missed-policy") as HTMLSelectElement).value as MissedPolicy});
@@ -1189,7 +1210,7 @@ async function startLogin(){
  if(loginInProgress)return;
  markLoginIntroduced();loginInProgress=true;loginFailure="";showPage("settings");render();
  try{
-  snapshot=await call<Snapshot>("login_with_chatgpt");
+  snapshot=await call<Snapshot>("login_with_chatgpt",{uiLocale:locale()});
   loginInProgress=false;render();showPage("status");
   // A successful authorization is independent of the next quota fetch.
   if(await refresh())toast("登入成功");
@@ -1197,13 +1218,13 @@ async function startLogin(){
  finally{loginInProgress=false;render();}
 }
 $("login").onclick=()=>void startLogin();
-$("logout").onclick=async()=>{if(!confirm("登出 ChatGPT 並關閉自動排程？"))return;
+$("logout").onclick=async()=>{if(!confirm(t("登出 ChatGPT 並關閉自動排程？")))return;
  try{markLoginIntroduced();loginFailure="";await call("sign_out");await load();showPage("settings");toast("已登出；排程已關閉");}
  catch(e){toast(String(e));}
 };
 $("ntfy-new").onclick=async()=>{
  const el=$("ntfy") as HTMLInputElement;
- if(el.value&& !confirm("更換 ntfy topic 後，舊網址訂閱端不再收到通知。確定建立新 Topic？"))return;
+ if(el.value&& !confirm(t("更換 ntfy topic 後，舊網址訂閱端不再收到通知。確定建立新 Topic？")))return;
  const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);
  el.value="https://ntfy.sh/codex-"+Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
  await settingsPatch({ntfy_topic:el.value});toast("已建立並儲存專屬 ntfy topic");
@@ -1261,15 +1282,15 @@ function configureDayResume(){
  const min=minAllowedTime(date);
  const proposed=min?new Date(date+"T"+min+":00").getTime():NaN;
  const max=Number.isFinite(proposed)?maxResumeCount(date,proposed):0;
- for(let i=0;i<=max;i++){const opt=new Option(i+" 次",String(i));count.add(opt);}
+ for(let i=0;i<=max;i++){const opt=new Option("",String(i));setText(opt,i+" 次");count.add(opt);}
  if(resumeAutoCount!==null){resumeAutoCount=Math.min(resumeAutoCount,max);count.value=String(resumeAutoCount);}
  count.disabled=resumeAutoCount===null||!min;
  check.disabled=!min;
  const q=snapshot?.usage;
   const reserved=snapshot?.projected_busy_until;
-  $("day-resume-hint").textContent=(q?.primary_confirmed&&q.five_reset?"目前 5h 視窗結束："+fdate(q.five_reset)+"。":"尚無已確認的 5h 視窗。")+
+  setText($("day-resume-hint"),(q?.primary_confirmed&&q.five_reset?"目前 5h 視窗結束："+fdate(q.five_reset)+"。":"尚無已確認的 5h 視窗。")+
     (reserved&&reserved*1000>(q?.five_reset?Date.parse(q.five_reset):0)+60000?" 含既有跨日接續，預估占用至 "+fdate(new Date(reserved*1000).toISOString())+"。":"")+
-    (min?" 此日最早 "+min+" 可開始；最多後續 "+max+" 次。實際時間依官方用量重算。":" 該日目前沒有可觸發的時間。");
+    (min?" 此日最早 "+min+" 可開始；最多後續 "+max+" 次。實際時間依官方用量重算。":" 該日目前沒有可觸發的時間。"));
 }
 function editDate(key:"weekly"|"today"|"tomorrow"){
  if(!snapshot)return;
@@ -1279,7 +1300,7 @@ function editDate(key:"weekly"|"today"|"tomorrow"){
  draft=(date?(ov?.rules??[]):snapshot.settings.rules).map(cloned);
  resumeAutoCount=date?(ov?.resume_auto_count??null):null;
  overrideOn=date?(ov?.enabled??false):false;
- $("rule-title").textContent=key==="weekly"?"每週預設":(key==="today"?"今天":"明天")+" · "+date;
+ setText($("rule-title"),key==="weekly"?"每週預設":(key==="today"?"今天":"明天")+" · "+date);
  $("override-wrap").hidden=!date;$("override-hint").hidden=!date;
  ($("override-checkbox") as HTMLInputElement).checked=overrideOn;
  $("rule-recommended").hidden=!!date;
@@ -1334,9 +1355,9 @@ function drawRuleEditor(){
   const enabled=document.createElement("label");enabled.className="check";
   const checkbox=document.createElement("input");checkbox.type="checkbox";checkbox.checked=rule.enabled;
   checkbox.onchange=()=>{rule.enabled=checkbox.checked;drawRuleEditor();};
-  enabled.append(checkbox,document.createTextNode("啟用"));top.append(enabled);
+  enabled.append(checkbox,textNode("啟用"));top.append(enabled);
   const type=document.createElement("select");type.className="rule-kind";
-  type.innerHTML='<option value="anchor">固定錨點</option><option value="resume">5h 接續</option>';
+  (type.innerHTML='<option value="anchor">固定錨點</option><option value="resume">5h 接續</option>',localizeMarkup(type));
   type.value=rule.start_kind??"anchor";
   type.onchange=()=>{rule.start_kind=type.value as "anchor"|"resume";if(type.value==="resume")rule.auto_count=0;drawRuleEditor();};
   if(weekly)top.append(type);
@@ -1344,14 +1365,14 @@ function drawRuleEditor(){
   time.hidden=rule.start_kind==="resume";
   if(!weekly){const min=minAllowedTime(today(editing==="today"?0:1));time.min=min;time.disabled=!min;}
   time.onchange=()=>{const [h,m]=time.value.split(":").map(Number);rule.hour=h;rule.minute=m;drawRuleEditor();};top.append(time);
-  const del=document.createElement("button");del.textContent="×";del.className="delete-rule";
+  const del=document.createElement("button");setText(del,"×");del.className="delete-rule";
   del.onclick=()=>{draft=draft.filter(x=>x!==rule);drawRuleEditor();};top.append(del);card.append(top);
   const chain=document.createElement("div");chain.className="rule-chain";
-  const label=document.createElement("label");label.textContent="後續自動";
+  const label=document.createElement("label");setText(label,"後續自動");
   const count=document.createElement("select");
   const maximum=maxSafe(rule,draft,weekly);
   for(let i=0;i<=6;i++){
-   const option=document.createElement("option");option.value=String(i);option.textContent=i+" 次";
+   const option=document.createElement("option");option.value=String(i);setText(option,i+" 次");
    option.disabled=i>maximum;count.append(option);
   }
   count.value=String(Math.min(rule.auto_count,maximum));rule.auto_count=Number(count.value);
@@ -1359,19 +1380,19 @@ function drawRuleEditor(){
   chain.append(label,count);chain.hidden=rule.start_kind==="resume";card.append(chain);
   if(weekly){
    const days=document.createElement("div");days.className="rule-days";
-   ["一","二","三","四","五","六","日"].forEach((text,i)=>{
+   Array.from({length:7},(_,i)=>weekday((i+1)%7)).forEach((text,i)=>{
     const day=document.createElement("label");day.className="day";
     const cb=document.createElement("input");cb.type="checkbox";cb.checked=rule.days[i];
     cb.onchange=()=>{rule.days[i]=cb.checked;drawRuleEditor();};
-    day.append(cb,document.createTextNode(text));days.append(day);
+    day.append(cb,textNode(text));days.append(day);
    });card.append(days);
   }
   const preview=document.createElement("p");preview.className="note";
-  preview.textContent=rule.start_kind==="resume"?"依當日有效的 5h 重置時刻持續接續；不固定每日時刻":
-  "預估："+ruleLabel(rule,false)+(rule.auto_count>=maximum&&maximum>0?" · 已達此錨點安全上限":"");
+  setText(preview,rule.start_kind==="resume"?"依當日有效的 5h 重置時刻持續接續；不固定每日時刻":
+  "預估："+ruleLabel(rule,false)+(rule.auto_count>=maximum&&maximum>0?" · 已達此錨點安全上限":""));
   card.append(preview);list.append(card);
  }
- if(!draft.length&&resumeAutoCount===null){const p=document.createElement("p");p.className="note";p.textContent="沒有錨點。";list.append(p);}
+ if(!draft.length&&resumeAutoCount===null){const p=document.createElement("p");p.className="note";setText(p,"沒有錨點。");list.append(p);}
  ($("rule-add") as HTMLButtonElement).disabled=!weekly&&!overrideOn;
 }
 $("rule-add").onclick=()=>{

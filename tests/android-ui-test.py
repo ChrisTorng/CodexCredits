@@ -52,7 +52,7 @@ mock = r"""
 try:
     with sync_playwright() as pw:
         browser=pw.chromium.launch(**({"executable_path": os.environ["TEST_CHROMIUM_PATH"]} if os.environ.get("TEST_CHROMIUM_PATH") else {}))
-        page=browser.new_page(viewport={"width":360,"height":780},user_agent="Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/134 Mobile Safari/537.36",has_touch=True)
+        page=browser.new_page(locale="zh-TW",viewport={"width":360,"height":780},user_agent="Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/134 Mobile Safari/537.36",has_touch=True)
         errors=[]
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.add_init_script(mock)

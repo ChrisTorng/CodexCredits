@@ -76,7 +76,7 @@ fn parse_callback(request:&str,expected:&str)->Result<Option<String>,String>{
     if error.is_some(){return Err(LOGIN_CANCELLED.into());}
     code.filter(|v|!v.is_empty()).map(Some).ok_or("授權碼不存在".into())
 }
-async fn callback(listener:TcpListener,state:&str)->Result<String,String>{
+async fn callback(listener:TcpListener,state:&str,language:&str)->Result<String,String>{
     let until=Instant::now()+Duration::from_secs(300);
     loop {
         let remaining=until.saturating_duration_since(Instant::now());
@@ -101,7 +101,8 @@ async fn callback(listener:TcpListener,state:&str)->Result<String,String>{
                  else if cancelled{"<h2>登入已取消</h2>請返回 Codex Credits，必要時重新登入。"}
                  else{"<h2>無效的登入回呼</h2>"};
         let status=if ok{"200 OK"}else{"400 Bad Request"};
-        let html=format!("<!doctype html><html lang='zh-Hant'><meta charset='utf-8'>{body}</html>");
+        let body=crate::locale::translate(body,language);let lang=if crate::locale::english(language){"en"}else{"zh-Hant"};
+        let html=format!("<!doctype html><html lang='{lang}'><meta charset='utf-8'>{body}</html>");
         let reply=format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{html}",html.len());
         let _=stream.write_all(reply.as_bytes()).await;let _=stream.shutdown().await;
         if cancelled{return Err(LOGIN_CANCELLED.into());}
@@ -127,7 +128,7 @@ fn parse_native_session(raw:&str)->Result<Session,String>{
     Ok(session)
 }
 
-pub async fn browser_login()->Result<Session,String>{
+pub async fn browser_login(language:&str)->Result<Session,String>{
     let listener=TcpListener::bind("127.0.0.1:0").await.map_err(|e|format!("無法啟動本機登入回呼: {e}"))?;
     let port=listener.local_addr().map_err(|e|e.to_string())?.port();
     let redirect=format!("http://127.0.0.1:{port}/auth/callback");
@@ -137,7 +138,7 @@ pub async fn browser_login()->Result<Session,String>{
     crate::android_bridge::open_url(url.as_str())?;
     #[cfg(not(target_os="android"))]
     webbrowser::open(url.as_str()).map_err(|e|format!("無法開啟瀏覽器: {e}"))?;
-    let code=callback(listener,&state).await?;
+    let code=callback(listener,&state,language).await?;
     #[cfg(target_os="android")]
     {
         // The browser callback succeeded; exchange via Android's native
