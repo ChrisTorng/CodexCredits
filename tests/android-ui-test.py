@@ -76,6 +76,71 @@ try:
         expect(page.locator("#page-status")).to_be_visible()
         expect(page.locator("#reset-action")).to_be_visible()
         expect(page.locator("#primary-chart canvas").first).to_be_visible()
+        # Real CDP touch gestures: plots scrub their time axis, while a
+        # gesture on non-chart content reveals the actual adjacent page.
+        swipe_session=page.context.new_cdp_session(page)
+        def touch(kind, x=0, y=0):
+            swipe_session.send("Input.dispatchTouchEvent", {"type":kind,"touchPoints":[] if kind in ("touchEnd","touchCancel") else [{"x":x,"y":y}]})
+        def move(x,y):
+            touch("touchMove",x,y)
+            page.wait_for_timeout(25)
+        plot=page.locator("#primary-chart").bounding_box()
+        y=int(plot["y"]+plot["height"]*.45)
+        x=int(plot["x"]+plot["width"]*.8)
+        touch("touchStart",x,y)
+        move(x-35,y)
+        readout=page.locator("#primary-chart-readout").inner_text()
+        move(x-95,y)
+        assert page.locator("#primary-chart-readout").inner_text()!=readout
+        touch("touchEnd")
+        expect(page.locator("#page-status")).to_be_visible()
+        assert not page.locator(".swipe-preview").count()
+        # Drag from header (outside charts and controls), verify partial
+        # movement before release and a real, painted history neighbour.
+        header=page.locator(".app-header").bounding_box()
+        assert header["height"]<=32
+        y=int(header["y"]+header["height"]/2)
+        touch("touchStart",300,y)
+        move(250,y);move(195,y)
+        assert page.locator("#page-status").bounding_box()["x"] < -80
+        expect(page.locator("#page-history")).to_have_class("page history-page swipe-preview")
+        assert page.locator("#page-history").bounding_box()["x"] < 300
+        assert page.locator("#page-history canvas").count()>0
+        expect(page.locator('[data-tab="status"]')).to_have_attribute("aria-selected","true")
+        touch("touchEnd")
+        expect(page.locator('[data-tab="history"]')).to_have_attribute("aria-selected","true")
+        assert page.locator("#page-history").bounding_box()["x"]==0
+        # Short drag cancels smoothly instead of changing tabs.
+        touch("touchStart",90,y);move(112,y)
+        page.wait_for_timeout(180)
+        touch("touchEnd")
+        page.wait_for_timeout(260)
+        expect(page.locator('[data-tab="history"]')).to_have_attribute("aria-selected","true")
+        assert page.locator("#page-history").bounding_box()["x"]==0
+        assert not page.locator(".swipe-preview").count()
+        # Return, then verify boundary rubber-banding and cancellation.
+        touch("touchStart",60,y);move(115,y);move(180,y);touch("touchEnd")
+        expect(page.locator('[data-tab="status"]')).to_have_attribute("aria-selected","true")
+        touch("touchStart",60,y);move(200,y);touch("touchEnd")
+        page.wait_for_timeout(260)
+        assert page.locator("#page-status").bounding_box()["x"]==0
+        assert not page.locator(".swipe-preview").count()
+        # The same interaction works on content outside the plot and across
+        # all four tabs; the mobile chart itself never navigates.
+        for selector, target in [(".quota .card-title","history"),(".history-events h2","schedule"),("#page-schedule h3","settings")]:
+            surface=page.locator(selector).first.bounding_box()
+            sy=int(surface["y"]+surface["height"]/2)
+            touch("touchStart",290,sy);move(235,sy);move(165,sy);touch("touchEnd")
+            expect(page.locator(f'[data-tab="{target}"]')).to_have_attribute("aria-selected","true")
+        page.locator('[data-tab="status"]').click()
+        for width in [320,360,390,1024]:
+            page.set_viewport_size({"width":width,"height":780})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+            assert page.locator(".app-header").bounding_box()["height"]<=32
+            assert page.locator(".tabs").bounding_box()["height"]<=48
+        page.set_viewport_size({"width":360,"height":780})
+        if os.environ.get("UI_SCREENSHOT"):
+            page.screenshot(path=os.environ["UI_SCREENSHOT"])
         # Announcement before weekly reset replaces the weekly horizon, and
         # the entire calendar header is visibly clickable on narrow phones.
         page.evaluate("mockGlobal(5)")
@@ -169,4 +234,4 @@ try:
         browser.close()
 finally:
     server.shutdown()
-print("Android-sized browser: first login, cancellation, retry, back navigation, logout and chart render passed")
+print("Android-sized browser: login, Back, chart scrubbing, finger-tracked tab paging, cancellation, all tabs, and compact layout passed")

@@ -280,3 +280,72 @@ button.calendar-day{min-height:29px;cursor:pointer}
 #global-countdown{color:#9c77c9;font-weight:700}
 .global-target .card-title>strong,.global-target .quota-values>strong,.global-target .chart-readout{color:#9c77c9}
 @media(max-width:360px){.global-reset-meta{font-size:10px;gap:2px}}
+
+/* Compact dashboard: a small brand bar, quiet navigation, consistent surfaces
+   and type hierarchy. Preserve the chart height rather than shrinking data. */
+:root{--page:#f4f6f9;--card:#fff;--border:#dce2e9;--button:#eaf0f6;--text:#202b38;--sub:#526274;--muted:#8d99a7;--nav-active:#e0edff}
+:root[data-theme=dark]{--page:#13171d;--card:#1d242d;--border:#333e4b;--button:#293441;--text:#eef2f7;--sub:#a8b6c7;--muted:#667587;--nav-active:#243e60}
+@media(prefers-color-scheme:dark){:root:not([data-theme]){--page:#13171d;--card:#1d242d;--border:#333e4b;--button:#293441;--text:#eef2f7;--sub:#a8b6c7;--muted:#667587;--nav-active:#243e60}}
+.app-header{padding:3px 12px;gap:5px;min-height:30px;height:30px;border-bottom:1px solid var(--border);background:var(--card)}
+.app-header h1{font-size:16px;line-height:1.2;font-weight:650;letter-spacing:.01em}
+.brand-icon{width:19px;height:19px;flex-basis:19px}
+.tabs{padding:3px 7px 5px;gap:3px;background:var(--page)}
+.tab{display:flex;align-items:center;justify-content:center;gap:4px;min-height:37px;border-radius:7px;padding:4px 2px;font-size:13px;font-weight:600}
+.tab.active{background:var(--nav-active);color:var(--text);box-shadow:inset 0 -2px 0 var(--blue)}
+.tab-icon{width:15px;height:15px;flex:0 0 15px}
+.tabs .wide-tab{display:none}
+.page{padding:2px 7px 12px}
+.card{margin:4px 0;padding:7px 9px;border-radius:8px}
+.card-title{gap:5px}
+.card-title>strong,h2{font-size:13px;font-weight:650}
+h3{font-size:14px;color:var(--text);margin:8px 2px 4px}
+.card.compact{padding:6px 9px;min-height:0}
+.card.compact p,.editor-card p{font-size:13px}
+.quota{padding:5px 7px 4px;height:132px;min-height:132px}
+.quota .card-title{height:24px;min-height:24px}
+.quota-values>strong{font-size:18px;font-weight:700}
+.weekly-quota{height:clamp(230px,36dvh,270px);min-height:230px}
+.sync-summary{padding:3px 3px 2px;font-size:11px}
+#page-status>.card.compact:not(.global-reset-card){display:flex;align-items:baseline;gap:7px;flex-wrap:wrap}
+#page-status>.card.compact:not(.global-reset-card) h2{margin:0;flex:0 0 auto}
+#status-next{flex:1;min-width:100px;text-align:right}
+#trigger-preview{padding:3px 2px;font-size:11px}
+#page-status>.button-row{min-height:39px;margin:2px 0 4px}
+button{border-radius:7px}
+.button-row>button{min-height:36px}
+input,select{min-height:38px;border-radius:6px}
+.setting-row{min-height:40px}
+.version-row{min-height:28px}
+#page-settings>.button-row{margin:3px 0 5px}
+#page-settings .note{padding:3px 0 5px}
+#page-schedule .editor-card{padding:5px 9px}
+.editor-card .card-title .small{min-height:34px}
+#page-status .banked-empty{padding:2px 7px;margin:4px 0}
+.banked{border-radius:8px}
+#global-reset-source,#global-countdown{font-variant-numeric:tabular-nums}
+.global-reset-card #calendar-toggle{min-height:30px}
+.history-page{padding:2px 7px 10px}
+.history-viewport{background:var(--card);border-radius:8px;border:1px solid var(--border)}
+.history-events{padding:6px 9px}
+.history-events h2{margin-bottom:4px}
+.event-item{padding:4px 0;border-bottom:1px solid var(--border)}
+.event-item:first-child{font-weight:600;color:var(--text)}
+@media(max-width:939px){
+ #app{touch-action:pan-y}
+ .content{position:relative}
+ .content>.page{position:absolute;inset:0;max-width:none;margin:0;width:100%;background:var(--page)}
+ .content>.page.swipe-preview{display:block;pointer-events:none}
+ .content>.history-page.swipe-preview{display:flex}
+ .pager-dragging>.page.visible,.pager-dragging>.page.swipe-preview{will-change:transform;transition:none;user-select:none}
+ .pager-settling>.page.visible,.pager-settling>.page.swipe-preview{will-change:transform;transition:transform 210ms cubic-bezier(.22,.72,.2,1)}
+}
+@media(prefers-reduced-motion:reduce){.pager-settling>.page{transition:none!important}}
+@media(min-width:940px){
+ .tabs .narrow-tab{display:none}.tabs .wide-tab{display:flex}
+ .content{padding:0 12px 10px;gap:9px}
+ .content>.page{padding:2px 0 8px}
+}
+@media(max-width:360px){.quota-values>strong{font-size:15px}.tab{gap:3px;font-size:12px}}
+.quota{display:flex;flex-direction:column}
+.quota .quota-chart{flex:1;min-height:0;height:auto}
+.quota .chart-readout{flex:0 0 15px}

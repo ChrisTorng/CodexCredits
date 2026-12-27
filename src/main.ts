@@ -29,9 +29,16 @@ type Event={at:string;kind:string;detail:string};
 const $=(id:string)=>document.getElementById(id)!;
 const app=$("app");
 const appIcon=new URL("../src-tauri/icons/brand.svg",import.meta.url).href;
+const tabIcon=(path:string)=>'<svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+path+'</svg>';
+const icons={
+ status:tabIcon('<path d="M3 14h4l3-8 4 13 3-5h4"/>'),
+ history:tabIcon('<path d="M4 19h16M7 15V9m5 6V4m5 11V7"/>'),
+ schedule:tabIcon('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+ settings:tabIcon('<path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.5" fill="var(--card)"/><circle cx="15" cy="17" r="2.5" fill="var(--card)"/>')
+};
 app.innerHTML=[
 `<header class="app-header"><img class="brand-icon" src="${appIcon}" alt=""><h1>Codex Credits</h1></header>`,
-'<nav class="tabs" aria-label="功能選單"><button class="tab narrow-tab active" data-tab="status">● 狀態</button><button class="tab narrow-tab" data-tab="history">▥ 歷程</button><button class="tab narrow-tab" data-tab="schedule">◷ 排程</button><button class="tab narrow-tab" data-tab="settings">⚙ 設定</button><button class="tab wide-tab active" data-group="usage">● 狀態與歷程</button><button class="tab wide-tab" data-group="planning">◷ 排程與設定</button></nav>',
+`<nav class="tabs" aria-label="功能選單" role="tablist"><button class="tab narrow-tab active" data-tab="status" role="tab" aria-controls="page-status">${icons.status}狀態</button><button class="tab narrow-tab" data-tab="history" role="tab" aria-controls="page-history">${icons.history}歷程</button><button class="tab narrow-tab" data-tab="schedule" role="tab" aria-controls="page-schedule">${icons.schedule}排程</button><button class="tab narrow-tab" data-tab="settings" role="tab" aria-controls="page-settings">${icons.settings}設定</button><button class="tab wide-tab active" data-group="usage" role="tab">${icons.status}狀態與歷程</button><button class="tab wide-tab" data-group="planning" role="tab">${icons.schedule}排程與設定</button></nav>`,
 '<div class="content">',
 '<main class="page visible" id="page-status">',
 '<p id="account" class="account" role="status" hidden></p>',
@@ -343,7 +350,7 @@ let historyDays:string[]=[],historyRowHeight=160,historyInitialized=false,histor
 let historyAnalysis:{windows:ReturnType<typeof interruptAtNextReset>;weekly:ReturnType<typeof observedQuotaWindows>}|null=null;
 const historyScroll=$("history-scroll");
 const historyKey=(id:string)=>id.startsWith("history-day-");
-function disposeHistory(id:string){charts[id]?.dispose();delete charts[id];delete chartReadoutData[id];delete chartSelection[id];}
+function disposeHistory(id:string){const chart=charts[id];if(chart)chartTouchListeners.get(chart)?.abort();chart?.dispose();delete charts[id];delete chartReadoutData[id];delete chartSelection[id];}
 // Android WebViews use an overlay scrollbar that disappears when idle.
 // Mirror scroll position in a thin permanent rail when older days exist.
 function updateHistoryRail(){
@@ -478,6 +485,7 @@ $("toast-close").onclick=closeToast;
 const call=async<T>(name:string,args?:Record<string,unknown>):Promise<T>=>invoke<T>(name,args);
 
 function showPage(name:string){
+ resetPager();
  if(name!==page)closeToast();
  page=name;
  const group=name==="status"||name==="history"?"usage":"planning";
@@ -491,39 +499,95 @@ function showPage(name:string){
   btn.classList.toggle("active",selected);btn.setAttribute("aria-selected",String(selected));
  }
  for(const item of Array.from(document.querySelectorAll<HTMLElement>(".page"))){
-  item.classList.toggle("visible",pages.includes(item.id.slice("page-".length)));
+  const visible=pages.includes(item.id.slice("page-".length));
+  item.classList.toggle("visible",visible);item.inert=!visible;
  }
  window.requestAnimationFrame(()=>{resizeVisibleCharts();draw();});
 }
 for(const btn of Array.from(document.querySelectorAll<HTMLButtonElement>(".tab"))){
  btn.onclick=()=>showPage(btn.dataset.tab??(btn.dataset.group==="planning"?"schedule":"status"));
 }
-// Deliberate horizontal swipe changes the four compact tabs. A chart tap
-// remains a readout; vertical gestures continue to native scroll controls.
+// On narrow screens, move the real neighbouring page with the finger.
+// A chart owns its own gesture; form fields, buttons and vertical scrolling
+// retain their native behaviour. No cloning of charts, dialogs or inputs.
 const swipeTabs=["status","history","schedule","settings"];
 const swipeSurface=document.querySelector<HTMLElement>(".content")!;
-let swipe:{x:number;y:number;axis:"x"|"y"|null}|null=null;
-swipeSurface.addEventListener("touchstart",e=>{
+const reduceMotion=matchMedia("(prefers-reduced-motion: reduce)");
+const gestureExcluded=".quota-chart,.history-chart,.chart-readout,button,input,select,textarea,label,a,[contenteditable],dialog";
+type PagerGesture={x:number;y:number;axis:"x"|"y"|null;from:HTMLElement;next:HTMLElement|null;dx:number;lastX:number;lastTime:number;velocity:number};
+let swipe:PagerGesture|null=null,settleTimer:ReturnType<typeof setTimeout>|undefined;
+function resetPager(){
+ if(settleTimer!==undefined)clearTimeout(settleTimer);
+ settleTimer=undefined;swipe=null;
+ swipeSurface.classList.remove("pager-dragging","pager-settling");
+ for(const item of Array.from(swipeSurface.querySelectorAll<HTMLElement>(".page"))){
+  item.classList.remove("swipe-preview");item.style.removeProperty("transform");
+ }
+}
+function pagerTransform(g:PagerGesture,dx:number){
+ g.from.style.transform=`translate3d(${dx}px,0,0)`;
+ if(g.next){
+  const side=swipeTabs.indexOf(g.next.id.slice(5))>swipeTabs.indexOf(page)?1:-1;
+  g.next.style.transform=`translate3d(${dx+side*swipeSurface.clientWidth}px,0,0)`;
+ }
+}
+function previewNeighbour(g:PagerGesture,dx:number){
+ const name=swipeTabs[swipeTabs.indexOf(page)+(dx<0?1:-1)];
+ const next=name?$("page-"+name):null;
+ if(next===g.next)return;
+ if(g.next){g.next.classList.remove("swipe-preview");g.next.style.removeProperty("transform");}
+ g.next=next;
+ if(next){
+  next.classList.add("swipe-preview");next.inert=true;
+  pagerTransform(g,dx);
+  // Size and paint only the single neighbour, not the entire retained history.
+  for(const [id,chart] of Object.entries(charts))if(next.contains(document.getElementById(id)))chart.resize();
+  drawPage(name);
+ }
+}
+function settlePager(commit:boolean){
+ const g=swipe;if(!g)return;
+ swipe=null;
+ const name=commit&&g.next?g.next.id.slice(5):null;
+ const end=name?Math.sign(g.dx)*swipeSurface.clientWidth:0;
+ swipeSurface.classList.remove("pager-dragging");
+ swipeSurface.classList.add("pager-settling");
+ pagerTransform(g,end);
+ // Use a bounded completion even if the WebView suppresses transitionend.
+ const finish=()=>{if(name)showPage(name);else resetPager();};
+ if(reduceMotion.matches)finish();else settleTimer=setTimeout(finish,230);
+}
+app.addEventListener("touchstart",e=>{
  const target=e.target as Element;
- if(wideLayout.matches||e.touches.length!==1||target.closest("button,input,select,textarea,label,a,[contenteditable]")){swipe=null;return;}
- const t=e.touches[0];swipe={x:t.clientX,y:t.clientY,axis:null};
+ if(e.touches.length!==1){if(swipe?.axis==="x")settlePager(false);else swipe=null;return;}
+ if(wideLayout.matches||settleTimer!==undefined||target.closest(gestureExcluded)||document.querySelector("dialog[open]"))return;
+ const t=e.touches[0];swipe={x:t.clientX,y:t.clientY,axis:null,from:$("page-"+page),next:null,dx:0,lastX:t.clientX,lastTime:performance.now(),velocity:0};
 },{capture:true,passive:true});
-swipeSurface.addEventListener("touchmove",e=>{
- const g=swipe,t=e.touches[0];if(!g||!t||e.touches.length!==1){swipe=null;return;}
- const dx=Math.abs(t.clientX-g.x),dy=Math.abs(t.clientY-g.y);
- if(!g.axis&&(dx>12||dy>12))g.axis=dx>dy*1.3?"x":"y";
- if(g.axis==="x"){if(e.cancelable)e.preventDefault();e.stopPropagation();}
-},{capture:true,passive:false});
-swipeSurface.addEventListener("touchend",e=>{
- const g=swipe,t=e.changedTouches[0];swipe=null;
- if(g?.axis!=="x"||!t)return;
+app.addEventListener("touchmove",e=>{
+ const g=swipe,t=e.touches[0];if(!g||!t)return;
+ if(e.touches.length!==1){if(g.axis==="x")settlePager(false);else swipe=null;return;}
  const dx=t.clientX-g.x,dy=t.clientY-g.y;
- if(Math.abs(dx)<50||Math.abs(dx)<Math.abs(dy)*1.3)return;
+ if(!g.axis&&(Math.abs(dx)>9||Math.abs(dy)>9)){
+  g.axis=Math.abs(dx)>Math.abs(dy)*1.3?"x":"y";
+  if(g.axis==="x")swipeSurface.classList.add("pager-dragging");
+ }
+ if(g.axis!=="x")return;
  if(e.cancelable)e.preventDefault();e.stopPropagation();
- const next=swipeTabs[swipeTabs.indexOf(page)+(dx<0?1:-1)];
- if(next)showPage(next);
+ const now=performance.now();
+ g.velocity=(t.clientX-g.lastX)/Math.max(1,now-g.lastTime);g.lastX=t.clientX;g.lastTime=now;
+ const limited=Math.max(-swipeSurface.clientWidth,Math.min(swipeSurface.clientWidth,dx));
+ previewNeighbour(g,limited);
+ g.dx=g.next?limited:limited*.22;
+ pagerTransform(g,g.dx);
 },{capture:true,passive:false});
-swipeSurface.addEventListener("touchcancel",()=>{swipe=null;},{capture:true,passive:true});
+app.addEventListener("touchend",e=>{
+ const g=swipe;if(!g)return;
+ if(g.axis!=="x"){swipe=null;return;}
+ if(e.cancelable)e.preventDefault();e.stopPropagation();
+ const distance=Math.abs(g.dx),flick=performance.now()-g.lastTime<100&&Math.abs(g.velocity)>.55&&Math.sign(g.velocity)===Math.sign(g.dx);
+ settlePager(!!g.next&&(distance>=swipeSurface.clientWidth*.26||(distance>=34&&flick)));
+},{capture:true,passive:false});
+app.addEventListener("touchcancel",()=>{if(swipe?.axis==="x")settlePager(false);else swipe=null;},{capture:true,passive:true});
 // Android native Back delegates to this handler before any activity navigation.
 Object.assign(window,{codexCreditsBack:():boolean=>{
  const dialogs=Array.from(document.querySelectorAll<HTMLDialogElement>("dialog[open]"));
@@ -607,6 +671,7 @@ function clearChartReadout(id:string){
 }
 const coarsePointer=matchMedia("(pointer: coarse)");
 const readoutBound=new WeakSet<echarts.ECharts>();
+const chartTouchListeners=new WeakMap<echarts.ECharts,AbortController>();
 function bindChartReadout(id:string,chart:echarts.ECharts,data:ReadoutData){
  chartReadoutData[id]=data;
  if(!readoutBound.has(chart)){
@@ -618,6 +683,26 @@ function bindChartReadout(id:string,chart:echarts.ECharts,data:ReadoutData){
   };
   chart.getZr().on("mousemove",e=>{if(!coarsePointer.matches)pick(e);});
   chart.getZr().on("click",pick);
+  const plot=chart.getDom(),controller=new AbortController();
+  chartTouchListeners.set(chart,controller);
+  const signal=controller.signal;
+  let gesture:{x:number;y:number;axis:"x"|"y"|null}|null=null;
+  plot.addEventListener("touchstart",e=>{
+   const t=e.touches[0];gesture=t&&e.touches.length===1?{x:t.clientX,y:t.clientY,axis:null}:null;
+  },{passive:true,signal});
+  plot.addEventListener("touchmove",e=>{
+   const g=gesture,t=e.touches[0];if(!g||!t||e.touches.length!==1)return;
+   const dx=Math.abs(t.clientX-g.x),dy=Math.abs(t.clientY-g.y);
+   if(!g.axis&&(dx>6||dy>6))g.axis=dx>dy*1.2?"x":"y";
+   if(g.axis!=="x")return;
+   if(e.cancelable)e.preventDefault();
+   const box=plot.getBoundingClientRect(),x=Math.max(5,Math.min(box.width-5,t.clientX-box.left)),y=Math.max(7,Math.min(box.height-30,t.clientY-box.top));
+   const time=chart.convertFromPixel({xAxisIndex:0},x);
+   if(typeof time==="number"){chart.dispatchAction({type:"updateAxisPointer",x,y});updateChartReadout(id,time);}
+  },{passive:false,signal});
+  plot.addEventListener("touchend",()=>{gesture=null;},{passive:true,signal});
+  plot.addEventListener("touchcancel",()=>{gesture=null;},{passive:true,signal});
+
   chart.getZr().on("globalout",()=>{if(!coarsePointer.matches)clearChartReadout(id);});
  }
  if(chartSelection[id]!=null){if(chartSelection[id]>=data.start&&chartSelection[id]<=data.end)updateChartReadout(id,chartSelection[id]);else clearChartReadout(id);}
@@ -773,16 +858,17 @@ function paintHistory(id:string,dateKey:string){
  },true);
  bindChartReadout(id,chart,{start,end,series:[{label:"5h",points:lines.active,ideals:windows.map(w=>idealSegment(w,start,end))},{label:"未確認",points:lines.idle},{label:"週",points:lines.weekly,ideals:weeklyWindows.map(w=>idealQuotaSegment(w,start,Math.min(end,now),7*24*3600000))}]});
 }
-function draw(){
+function drawPage(name:string){
  if(!snapshot)return;
- if($("page-status").classList.contains("visible")){
+ if(name==="status"){
   const u=snapshot.usage;
   paintQuota("primary-chart",u?.five_hour,u?.five_reset,false,!!u?.primary_confirmed&&!!u.five_reset&&Date.parse(u.five_reset)>Date.now());
   paintQuota("weekly-chart",u?.weekly,u?.weekly_reset,true,true);
  }
- if($("page-history").classList.contains("visible")){
-  renderVisibleHistory(true);
- }
+ if(name==="history")renderVisibleHistory(true);
+}
+function draw(){
+ for(const item of Array.from(swipeSurface.querySelectorAll<HTMLElement>(".page.visible,.page.swipe-preview")))drawPage(item.id.slice(5));
 }
 let calendarSelection:number|null=null,calendarSignature="";
 $("calendar-toggle").onclick=()=>{
