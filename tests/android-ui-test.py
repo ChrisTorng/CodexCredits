@@ -17,6 +17,7 @@ mock = r"""
  const settings={mode:'off',missed_anchor_policy:'next_slot',sampling_minutes:10,retention_days:30,rules:[],overrides:{},ntfy_topic:'',theme:'system',native_notify_enabled:false};
  let signed=false;
  let usage=null;
+ let global=null;
  const now=Date.now(),isot=n=>new Date(n).toISOString();
  const history=[{at:isot(now-1200000),five_hour:1,weekly:18,five_reset:isot(now+3600000),weekly_reset:isot(now+86400000)},
  {at:isot(now-600000),five_hour:2,weekly:18,five_reset:isot(now+3600000),weekly_reset:isot(now+86400000)}];
@@ -24,8 +25,9 @@ mock = r"""
    const noon=new Date();noon.setDate(noon.getDate()-d);noon.setHours(12,0,0,0);
    for(let i=0;i<4;i++)history.push({at:isot(+noon+i*600000),five_hour:i,weekly:18,five_reset:isot(+noon+5*3600000),weekly_reset:isot(+noon+86400000)});
  }
+ window.mockGlobal=(hours)=>{global=hours===null?null:{last_reset_at:isot(now-2*86400000),avg_days:3,median_days:2,announcement_post_at:isot(now-3600000),announced_deadline_at:isot(now+hours*3600000)};};
  const snapshot=()=>({settings,usage,credits:signed?{count:1,available:[{id:'test',title:'Test',description:'Mock only',expires_at:isot(now+86400000)}]}:null,
- global:null,armed:false,ntfy_status:'',next:null,error:null,signed_in:signed});
+ global,armed:false,ntfy_status:'',next:null,error:null,signed_in:signed});
  window.mockCalls=[];
  window.__TAURI_INTERNALS__={
    transformCallback:()=>1,unregisterCallback:()=>{},invoke:async(cmd,args)=>{
@@ -74,6 +76,35 @@ try:
         expect(page.locator("#page-status")).to_be_visible()
         expect(page.locator("#reset-action")).to_be_visible()
         expect(page.locator("#primary-chart canvas").first).to_be_visible()
+        # Announcement before weekly reset replaces the weekly horizon, and
+        # the entire calendar header is visibly clickable on narrow phones.
+        page.evaluate("mockGlobal(5)")
+        page.locator("#check").click()
+        expect(page.locator("#weekly-title")).to_have_text("Global Reset")
+        expect(page.locator(".weekly-quota")).to_have_class("card quota weekly-quota global-target")
+        expect(page.locator("#weekly-chart-readout")).to_contain_text("期限目標剩")
+        expect(page.locator("#weekly-deviation")).to_have_text("")
+        expect(page.locator("#global-countdown")).to_contain_text("剩")
+        expect(page.locator("#global-reset-source")).to_contain_text("公告")
+        assert page.locator("#calendar-toggle").bounding_box()["width"]>270
+        page.locator("#calendar-toggle").click()
+        expect(page.locator("#reset-calendar")).to_be_visible()
+        expect(page.locator("#calendar-toggle")).to_have_attribute("aria-expanded","true")
+        page.locator("#calendar-toggle").click()
+        expect(page.locator("#reset-calendar")).not_to_be_visible()
+        for width in [320,360,390,1024]:
+            page.set_viewport_size({"width":width,"height":780})
+            assert page.locator(".global-reset-meta").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+            assert page.locator("#calendar-toggle").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+        page.set_viewport_size({"width":360,"height":780})
+        page.evaluate("mockGlobal(30)")
+        page.locator("#check").click()
+        expect(page.locator("#weekly-title")).to_have_text("週用量")
+        expect(page.locator("#global-countdown")).to_contain_text("剩")
+        page.evaluate("mockGlobal(null)")
+        page.locator("#check").click()
+        expect(page.locator("#global-countdown")).not_to_be_visible()
+
         page.locator("#reset-action").click()
         expect(page.locator("#reset-dialog")).to_be_visible()
         assert page.evaluate("window.codexCreditsBack()") is True

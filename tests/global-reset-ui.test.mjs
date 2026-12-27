@@ -49,3 +49,37 @@ test("five weeks ending at the announced week or today, crossing months",()=>{
  assert.equal(days[29].resets[0].kind,"announced");
  assert.equal(new Date(calendarRecentWeeks(null,now)[34].at).getDate(),26);
 });
+
+test("Global Reset target only replaces a later weekly deadline and starts at current remaining",async()=>{
+ const {globalQuotaPlan,globalResetCard}=await import("../src/global-reset-ui.ts");
+ const h=3600000,now=Date.parse("2026-12-27T23:00:00Z"),iso=t=>new Date(t).toISOString();
+ const g={last_reset_at:iso(now-24*h),avg_days:null,median_days:null,announcement_post_at:iso(now-h),announced_deadline_at:iso(now+5*h)};
+ const end=iso(now+24*h),p=globalQuotaPlan(g,end,20,now);
+ assert.deepEqual(p.ideal[0],[now,80]);
+ assert.equal(p.end,now+5*h);
+ assert.ok(Math.abs(p.target-64.4)<1e-8);
+ assert.equal(globalQuotaPlan(g,iso(now+4*h),20,now),null);
+ assert.equal(globalQuotaPlan(g,iso(now+5*h),20,now),null);
+ assert.equal(globalQuotaPlan(g,end,20,now+5*h),null);
+ assert.equal(globalQuotaPlan(g,end,null,now),null);
+ assert.equal(globalQuotaPlan({...g,last_reset_at:iso(now-h/2)},end,20,now),null);
+ const reachable=globalQuotaPlan(g,end,90,now);
+ assert.ok(reachable.target<1e-8);
+ const card=globalResetCard(g,now);
+ assert.match(card.announcement,/公告/);assert.equal(card.countdown,"剩 5h");
+});
+
+test("Global Reset projection respects a depleted or partly spent active 5h window",async()=>{
+ const {globalQuotaPlan}=await import("../src/global-reset-ui.ts");
+ const h=3600000,now=Date.parse("2026-12-27T23:00:00Z"),iso=t=>new Date(t).toISOString();
+ const g={last_reset_at:iso(now-24*h),avg_days:null,median_days:null,announcement_post_at:iso(now-h),announced_deadline_at:iso(now+5*h)};
+ const end=iso(now+24*h);
+ const p=globalQuotaPlan(g,end,20,now,{used:100,reset:iso(now+2*h),confirmed:true});
+ assert.deepEqual(p.ideal.slice(0,2),[[now,80],[now+2*h,80]]);
+ assert.ok(Math.abs(p.target-(80-15.6*3/5))<1e-8);
+ const partial=globalQuotaPlan(g,end,20,now,{used:90,reset:iso(now+4*h),confirmed:true});
+ assert.ok(Math.abs(partial.target-(80-1.56-15.6/5))<1e-8);
+ assert.ok(partial.ideal.length>=4);
+ const reachable=globalQuotaPlan(g,end,97,now,{used:100,reset:iso(now+2*h),confirmed:true});
+ assert.ok(reachable.target<1e-8);
+});

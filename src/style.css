@@ -268,3 +268,15 @@ button.calendar-day{min-height:29px;cursor:pointer}
 #reset-calendar[hidden],#global-reset-source[hidden]{display:none!important}
 #global-reset-source{text-align:right;color:#9c77c9!important}
 .global-reset-line #global-reset{margin-left:auto;text-align:right}
+
+/* A real, full-width calendar disclosure and a compact two-row summary. */
+.global-reset-card #calendar-toggle{display:flex;align-items:center;gap:6px;width:100%;min-height:28px;padding:3px 6px;border:1px solid var(--border);border-radius:6px;background:var(--card);font-size:12px;color:var(--text);text-align:left;cursor:pointer}
+#calendar-toggle strong{font-size:13px;color:var(--text)}
+#calendar-toggle #global-reset-source{margin:0 0 0 auto;font-size:11px;white-space:nowrap}
+.calendar-chevron{margin-left:auto;font-size:19px;line-height:1;transition:transform .15s;color:var(--text)}
+#calendar-toggle[aria-expanded="true"] .calendar-chevron{transform:rotate(180deg)}
+#calendar-toggle #global-reset-source:not([hidden])+.calendar-chevron{margin-left:0}
+.global-reset-meta{display:flex;justify-content:space-between;align-items:center;gap:4px;padding:3px 0 0;font-size:11px;white-space:nowrap;font-variant-numeric:tabular-nums}
+#global-countdown{color:#9c77c9;font-weight:700}
+.global-target .card-title>strong,.global-target .quota-values>strong,.global-target .chart-readout{color:#9c77c9}
+@media(max-width:360px){.global-reset-meta{font-size:10px;gap:2px}}
