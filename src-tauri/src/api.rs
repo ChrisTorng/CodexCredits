@@ -218,6 +218,29 @@ pub async fn trigger_minimal(token:&str,account_id:Option<&str>)->Result<(),Stri
  let raw=response.text().await.map_err(|e|format!("Codex 串流中斷，完成狀態不明：{e}"))?;
  completed_codex_stream(&raw)
 }
+// The tracker sometimes marks an explicit official promise as "likely" with
+// no structured window. Recover only an unambiguous day + Pacific deadline
+// from the actual post, never from model probabilities or historical windows.
+fn explicit_pacific_deadline(summary:&str,post:&str)->Option<String>{
+ let text=summary.to_ascii_lowercase();
+ if !text.contains("reset"){return None}
+ let (before,after)=text.split_once("lands by ")?;
+ let tomorrow=before.contains("tomorrow");
+ let today=before.contains("today");
+ if tomorrow==today{return None}
+ let deadline=after.split('.').next()?.trim();
+ let (clock,zone)=deadline.rsplit_once(' ')?;
+ let offset=match zone{"pst"=>-8*3600,"pdt"=>-7*3600,_=>return None};
+ let clock=clock.replace(' ',"");
+ let (time,pm)=if let Some(t)=clock.strip_suffix("pm"){(t,true)}else{(clock.strip_suffix("am")?,false)};
+ let (hour,minute)=if let Some((h,m))=time.split_once(':'){(h.parse::<u32>().ok()?,m.parse::<u32>().ok()?)}else{(time.parse::<u32>().ok()?,0)};
+ if !(1..=12).contains(&hour)||minute>=60{return None}
+ let tz=chrono::FixedOffset::east_opt(offset)?;
+ let posted=chrono::DateTime::parse_from_rfc3339(post).ok()?.with_timezone(&tz);
+ let day=if tomorrow{posted.date_naive().succ_opt()?}else{posted.date_naive()};
+ let local=day.and_hms_opt(hour%12+if pm{12}else{0},minute,0)?;
+ Some(local.and_local_timezone(tz).single()?.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs,true))
+}
 // Only a dated global commitment, not the site's statistical forecast or a
 // banked-reset opportunity. A deadline is not proof that the reset occurred.
 fn apply_global_forecast(global:&mut Global,forecast:&Value,now_ms:i64){
@@ -229,16 +252,21 @@ fn apply_global_forecast(global:&mut Global,forecast:&Value,now_ms:i64){
  let display=&forecast["reset_outlook"]["display_signal"];
  let window=&signal["window"];
  let post=signal["at"].as_str().unwrap_or("");
- let target=window["target_at"].as_str().unwrap_or("");
  let last=global.last_reset_at.as_deref().map(stamp).unwrap_or(0);
- if forecast["mode"]=="announced"&&signal["signal_type"]=="dated_commitment"
-  &&display["reset_type"]=="global"&&display["tweet_id"]==signal["tweet_id"]
-  &&signal["tweet_id"].as_str().is_some_and(|id|!id.is_empty()&&id.bytes().all(|b|b.is_ascii_digit()))
-  &&forecast["latest_alert"]["state"]=="active"
-  &&forecast["latest_alert"]["id"]==signal["tweet_id"]
-  &&window["target_kind"]=="deadline"&&window["target_at"]==window["end_at"]
-  &&stamp(post)>last&&stamp(post)<=now_ms&&stamp(target)>now_ms&&stamp(target)>stamp(post){
-  global.announced_deadline_at=Some(target.into());global.announcement_post_at=Some(post.into());
+ if forecast["mode"]!="announced"
+  ||display["reset_type"]!="global"||display["tweet_id"]!=signal["tweet_id"]
+  ||!signal["tweet_id"].as_str().is_some_and(|id|!id.is_empty()&&id.bytes().all(|b|b.is_ascii_digit()))
+  ||forecast["latest_alert"]["state"]!="active"
+  ||forecast["latest_alert"]["id"]!=signal["tweet_id"]
+  ||stamp(post)<=last||stamp(post)>now_ms{return}
+ let target=if signal["signal_type"]=="dated_commitment"
+  &&window["target_kind"]=="deadline"&&window["target_at"]==window["end_at"]{
+  window["target_at"].as_str().map(str::to_owned)
+ }else if signal["signal_type"]=="promise"&&window.is_null(){
+  signal["summary"].as_str().and_then(|summary|explicit_pacific_deadline(summary,post))
+ }else{None};
+ if let Some(target)=target.filter(|target|stamp(target)>now_ms&&stamp(target)>stamp(post)){
+  global.announced_deadline_at=Some(target);global.announcement_post_at=Some(post.into());
  }
 }
 impl Global{
@@ -341,6 +369,23 @@ pub async fn ntfy_send(topic:&str,title:&str,message:&str)->Result<(),String>{
   apply_global_forecast(&mut g,&data,stamp("2026-12-27T00:00:00Z"));assert!(g.announced_deadline_at.is_none());
   data["reset_outlook"]["display_signal"]["reset_type"]=serde_json::json!("banked");
   apply_global_forecast(&mut g,&data,now);assert!(g.announced_deadline_at.is_none());
+ }
+ #[test]fn explicit_promise_without_window_uses_post_day_in_pacific_time(){
+  let now=stamp("2026-12-27T07:12:48Z");
+  let mut g=Global{last_reset_at:Some("2026-12-26T22:33:59Z".into()),..Default::default()};
+  let mut data=serde_json::json!({"mode":"announced","updated_at":"2026-12-27T07:12:48Z",
+   "official_signal":{"tweet_id":"2136995950824673692","signal_type":"promise","at":"2026-12-27T01:21:52Z",
+    "summary":"Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST. https://t.co/kNRVie2zPr","window":null},
+   "reset_outlook":{"display_signal":{"tweet_id":"2136995950824673692","reset_type":"global"}},
+   "latest_alert":{"state":"active","id":"2136995950824673692"}});
+  apply_global_forecast(&mut g,&data,now);
+  assert_eq!(g.announced_deadline_at.as_deref(),Some("2026-12-28T00:00:00Z"));
+  apply_global_forecast(&mut g,&data,stamp("2026-12-28T00:00:00Z"));
+  assert!(g.announced_deadline_at.is_none());
+  data["official_signal"]["summary"]=serde_json::json!("Maybe another reset tomorrow.");
+  apply_global_forecast(&mut g,&data,now);assert!(g.announced_deadline_at.is_none());
+  assert_eq!(explicit_pacific_deadline("Reset today. Lands by 4:30 pm PDT.","2026-07-09T01:00:00Z").as_deref(),Some("2026-07-08T23:30:00Z"));
+  assert!(explicit_pacific_deadline("Reset sometime tomorrow. Lands by 4pm.","2026-12-27T01:21:52Z").is_none());
  }
  #[test]fn global_calendar_survives_legacy_peer_and_rejects_older_timeline(){
   let old=Global{timeline_checked_at:Some("2026-12-26T07:00:00Z".into()),

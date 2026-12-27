@@ -109,7 +109,7 @@ export function quotaDeviation(used:number|null|undefined,checkedAt:string|null|
 export function deviationLabel(delta:number|null):string{
  if(delta===null)return "";
  const rounded=Math.round(Math.abs(delta)*10)/10;
- return rounded===0?"理想 0pp":`理想 ${delta>0?"+":"−"}${rounded.toFixed(1)}pp`;
+ return rounded===0?"理想 0%":`理想 ${delta>0?"+":"−"}${rounded.toFixed(1)}%`;
 }
 export type TimelineEvent={at:string;kind:string;detail:string};
 export type ResetMarker={at:number;label:string;kind:"used"|"possible"|"expiry"|"global"};
@@ -156,7 +156,7 @@ export function resetMarkers(events:readonly TimelineEvent[],credits:readonly Cr
 /** A week is a seven-day interval; weekdays are more useful than dates here. */
 export function weekdayTick(at:number,edge=false):string{
  const day=new Date(at);
- const name="週"+"日一二三四五六"[day.getDay()];
+ const name="日一二三四五六"[day.getDay()];
  return edge?name+"\n"+String(day.getHours()).padStart(2,"0")+":"+String(day.getMinutes()).padStart(2,"0"):name;
 }
 /** Show only the confirmed current 5h interval inside the weekly view.

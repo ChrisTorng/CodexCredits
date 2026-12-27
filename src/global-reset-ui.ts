@@ -14,11 +14,11 @@ export function globalResetSummary(global:GlobalResetSummary|null,now=Date.now()
  if(!global?.last_reset_at)return "尚無資料 · codex-reset.com";
  const last=Date.parse(global.last_reset_at);
  if(!Number.isFinite(last)||last>now)return "Global Reset 記錄時間異常，等待重新更新";
- const age=(now-last)/86400000;
+ const elapsed=Math.floor((now-last)/60000);
+ const age=`${Math.floor(elapsed/60)} 小時 ${elapsed%60} 分`;
  const deadline=announcedDeadline(global,now);
- const stats=deadline!==null?"\n公告最遲 "+compactLocalDateTime(new Date(deadline).toISOString()):global.median_days!=null&&Number.isFinite(global.median_days)?
-  "\n近期間隔中位數 "+global.median_days.toFixed(1)+" 天":"";
- return "上次 "+compactLocalDateTime(global.last_reset_at)+" · 已 "+age.toFixed(1)+" 天"+(stats||"\n")+" · 來源 codex-reset.com";
+ const stats=deadline!==null?"\n公告最遲 "+compactLocalDateTime(new Date(deadline).toISOString()):"";
+ return "上次 "+compactLocalDateTime(global.last_reset_at)+" · 已 "+age+stats;
 }
 
 
@@ -37,4 +37,17 @@ export function calendarMonth(year:number,month:number,global:GlobalResetSummary
   return {day:i+1,at:date.getTime(),resets:resets.filter(r=>r.at>=date.getTime()&&r.at<next.getTime())};
  });
  return {year:first.getFullYear(),month:first.getMonth(),offset:first.getDay(),days};
+}
+
+/** Five local calendar weeks, ending in the current or announced deadline week. */
+export function calendarRecentWeeks(global:GlobalResetSummary|null|undefined,now=Date.now()){
+ const resets=calendarResets(global,now);
+ const anchor=new Date(Math.max(now,announcedDeadline(global,now)??now));
+ anchor.setHours(0,0,0,0);
+ anchor.setDate(anchor.getDate()-anchor.getDay()-28);
+ return Array.from({length:35},(_,i)=>{
+  const date=new Date(anchor);date.setDate(date.getDate()+i);
+  const next=new Date(date);next.setDate(next.getDate()+1);
+  return {day:date.getDate(),at:date.getTime(),resets:resets.filter(r=>r.at>=date.getTime()&&r.at<next.getTime())};
+ });
 }

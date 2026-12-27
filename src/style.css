@@ -263,3 +263,8 @@ button.calendar-day{min-height:29px;cursor:pointer}
 
 
 .observed-reset::after{content:"";position:absolute;width:5px;height:5px;border-radius:50%;background:#9c77c9;right:4px;bottom:4px}
+
+#calendar-toggle{min-height:0;padding:0;border:0;background:none;color:var(--sub);font-size:13px;font-weight:700;white-space:nowrap;cursor:pointer}
+#reset-calendar[hidden],#global-reset-source[hidden]{display:none!important}
+#global-reset-source{text-align:right;color:#9c77c9!important}
+.global-reset-line #global-reset{margin-left:auto;text-align:right}

@@ -71,8 +71,8 @@ test("weekly budget grid counts estimated full windows from zero; deviation comp
  assert.equal(quotaDeviation(80,future(0),end,5*HOUR,true),-30);
  assert.equal(quotaDeviation(30,future(0),end,5*HOUR,false),null);
  assert.equal(quotaDeviation(20,future(-4*HOUR),end,5*HOUR,true),null);
- assert.equal(deviationLabel(20),"理想 +20.0pp");
- assert.equal(deviationLabel(-30),"理想 −30.0pp");
+ assert.equal(deviationLabel(20),"理想 +20.0%");
+ assert.equal(deviationLabel(-30),"理想 −30.0%");
 });
 test("reset markers are consumption/expiration/history facts, not armed/reminder placeholders",()=>{
  const event=(diff,kind,detail)=>({at:future(diff),kind,detail});
@@ -102,8 +102,8 @@ test("canonical bank use markers supersede nearby detailed legacy messages, not 
 
 test("weekday labels and current confirmed 5h band rather than compressed repeated traces",()=>{
  const start=new Date(2026,11,26,13,30).getTime(),end=start+7*DAY,now=start+HOUR;
- assert.equal(weekdayTick(start),"週六");
- assert.equal(weekdayTick(start,true),"週六\n13:30");
+ assert.equal(weekdayTick(start),"六");
+ assert.equal(weekdayTick(start,true),"六\n13:30");
  const reset=new Date(start+5*HOUR).toISOString();
  assert.deepEqual(currentFiveHourBand(reset,true,start,end,now),[start,start+5*HOUR]);
  assert.equal(currentFiveHourBand(reset,false,start,end,now),null);

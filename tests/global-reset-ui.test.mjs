@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {globalResetSummary,calendarResets,calendarMonth} from "../src/global-reset-ui.ts";
+import {globalResetSummary,calendarResets,calendarMonth,calendarRecentWeeks} from "../src/global-reset-ui.ts";
 const last="2026-10-28T06:35:00Z";
-test("only observed last reset, elapsed days and historical median are shown",()=>{
+test("only observed last reset and elapsed hours/minutes are shown",()=>{
  const now=Date.parse("2026-11-04T14:30:00Z");
  const text=globalResetSummary({last_reset_at:last,avg_days:2.1,median_days:2,
   median_estimate_at:"2026-10-30T08:41:00Z",p24:36,p48:59,age_days:2},now);
- assert.match(text,/上次/);assert.match(text,/已 7\.3 天/);assert.match(text,/中位數 2\.0 天/);
+ assert.match(text,/上次/);assert.match(text,/已 175 小時 55 分/);assert.doesNotMatch(text,/中位數/);
  assert.doesNotMatch(text,/10\/30|24h|48h|36%|59%|預估|推估|下一次|平均/);
 });
 test("a future/invalid last reset is never presented as history",()=>{
@@ -35,4 +35,17 @@ test("calendar uses full verified public history, not local retention or unannou
  assert.equal(calendarMonth(2026,11,g,now).days[26].resets[0].kind,"announced");
  assert.equal(calendarResets({...g,announcement_post_at:null,verified_reset_times:[past,recent]},now).length,2);
  assert.equal(calendarResets({...g,verified_reset_times:[past,recent]},Date.parse(future)).filter(x=>x.kind==="announced").length,0);
+});
+
+test("five weeks ending at the announced week or today, crossing months",()=>{
+ const now=new Date(2026,11,26,12).getTime();
+ const target=new Date(2026,11,28,8).toISOString();
+ const g={last_reset_at:new Date(2026,11,25,10).toISOString(),avg_days:null,median_days:null,
+  announcement_post_at:new Date(2026,11,26,1).toISOString(),announced_deadline_at:target};
+ const days=calendarRecentWeeks(g,now);
+ assert.equal(days.length,35);
+ assert.equal(new Date(days[0].at).getDay(),0);
+ assert.equal(new Date(days[28].at).getDate(),27);
+ assert.equal(days[29].resets[0].kind,"announced");
+ assert.equal(new Date(calendarRecentWeeks(null,now)[34].at).getDate(),26);
 });
