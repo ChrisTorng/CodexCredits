@@ -6,7 +6,7 @@ import java.util.regex.*;
 // Same bounded, explicit Pacific deadline parser as the desktop Rust client.
 // No probabilistic, undated, or vaguely worded hints become scheduled targets.
 final class GlobalAnnouncement {
-    private static final Pattern CLOCK=Pattern.compile("^(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s+(pst|pdt)$");
+    private static final Pattern CLOCK=Pattern.compile("^([0-9]{1,2})(?::([0-9]{2}))?\\s*(am|pm)\\s+(pst|pdt)$");
     private GlobalAnnouncement(){}
     static String explicitPacificDeadline(String summary,String posted){
         try{
