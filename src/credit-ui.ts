@@ -16,6 +16,12 @@ export function bankedResetEligibility(usage:BankedQuota|null|undefined){
   ||(weeklyRemaining!==null&&weeklyRemaining<80);
  return {eligible,known,fiveCovered,fiveRemaining,weeklyRemaining};
 }
+/** Accenting a credit is a reminder, not a change to redemption eligibility. */
+export function bankedResetNeedsAttention(usage:BankedQuota|null|undefined,available:number,fresh:boolean):boolean{
+ if(!fresh||available<=0)return false;
+ const quota=bankedResetEligibility(usage);
+ return quota.weeklyRemaining===0||(quota.fiveCovered&&quota.fiveRemaining===0);
+}
 export function bankedQuotaLabel(value:number|null):string{
  return value===null?"尚無資料":Number(value.toFixed(1))+"%";
 }

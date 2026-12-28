@@ -34,6 +34,7 @@ MOCK = r"""
     {id:'a',title:'Mock credit',description:'Fixture only',expires_at:new Date(now+86400000).toISOString()}
    ]};
  };
+ window.mockBankedExhausted=()=>{snapshot.usage.five_hour=100;snapshot.usage.checked_at=iso(Date.now());};
  window.mockRemoveFirstCredit=()=>{snapshot.credits.available=snapshot.credits.available.filter(x=>x.id!=='a');snapshot.credits.count=1;};
  window.mockPairCount=0;
  window.mockIncludedHistory=null;

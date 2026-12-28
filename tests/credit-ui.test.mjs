@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,chartTooltipPosition,quotaInteriorTicks,bankedCountdown,bankedWarningStage,bankedResetEligibility,bankedQuotaLabel,timelineTicks,historyFallbackTicks,DAY,HOUR,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents,weekdayTick,currentFiveHourBand} from "../src/credit-ui.ts";
+import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,chartTooltipPosition,quotaInteriorTicks,bankedCountdown,bankedWarningStage,bankedResetEligibility,bankedResetNeedsAttention,bankedQuotaLabel,timelineTicks,historyFallbackTicks,DAY,HOUR,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents,weekdayTick,currentFiveHourBand} from "../src/credit-ui.ts";
 const now=Date.parse("2026-10-30T12:00:00Z"),future=(ms)=>new Date(now+ms).toISOString();
 test("nearest unexpired credit uses expiry, not API array order",()=>{
  assert.equal(nearestCredit([{id:"late",expires_at:future(12*DAY)},{id:"old",expires_at:future(-DAY)},{id:"soon",expires_at:future(2*DAY)}],now)?.id,"soon");
@@ -108,4 +108,16 @@ test("weekday labels and current confirmed 5h band rather than compressed repeat
  assert.deepEqual(currentFiveHourBand(reset,true,start,end,now),[start,start+5*HOUR]);
  assert.equal(currentFiveHourBand(reset,false,start,end,now),null);
  assert.equal(currentFiveHourBand(reset,true,start,end,start+6*HOUR),null);
+});
+
+test("banked attention only when a fresh affected quota is exhausted and a credit is available",()=>{
+ const q=(five,weekly,plan="plus")=>({five_hour:five,weekly,plan});
+ assert.equal(bankedResetNeedsAttention(q(100,50),1,true),true);
+ assert.equal(bankedResetNeedsAttention(q(50,100),1,true),true);
+ assert.equal(bankedResetNeedsAttention(q(99,99),1,true),false);
+ assert.equal(bankedResetNeedsAttention(q(100,100),0,true),false);
+ assert.equal(bankedResetNeedsAttention(q(100,100),1,false),false);
+ assert.equal(bankedResetNeedsAttention(q(100,90,"pro"),1,true),false);
+ assert.equal(bankedResetNeedsAttention(q(10,100,"pro"),1,true),true);
+ assert.equal(bankedResetNeedsAttention(q(null,null),1,true),false);
 });

@@ -12,7 +12,7 @@ echarts.use([LineChart,GridComponent,TooltipComponent,LegendComponent,TitleCompo
 import {actualFiveHourWindows,observedQuotaWindows,eventConfirmedFiveHourWindows,historyScheduleGuides,interruptAtNextReset,idealSegment,idealQuotaSegment,windowBoundaries,readableBoundaries,clockLabel,FIVE_HOUR_MS,historyObservationLines} from "./chart-windows";
 import {buildHistoryFeed} from "./history-feed";
 import {globalResetCard,globalQuotaPlan,announcedDeadline,calendarRecentWeeks,calendarResets,type GlobalResetSummary} from "./global-reset-ui";
-import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,bankedCountdown,bankedResetEligibility,bankedQuotaLabel,quotaInteriorTicks,timelineTicks,historyFallbackTicks,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents,weekdayTick,currentFiveHourBand} from "./credit-ui";
+import {nearestCredit,activeCreditsByExpiry,compactLocalDateTime,bankedCountdown,bankedResetEligibility,bankedResetNeedsAttention,bankedQuotaLabel,quotaInteriorTicks,timelineTicks,historyFallbackTicks,weeklyBudgetGuides,quotaDeviation,deviationLabel,resetMarkers,resetHistoryEvents,weekdayTick,currentFiveHourBand} from "./credit-ui";
 import {text as t,setText,setAttribute,textNode,localizeMarkup,setLocale,resolveLocale,languagePreference,locale,chartLabels,weekday,type Language} from "./locale";
 import "./style.css";
 
@@ -53,7 +53,7 @@ const icons={
 '<p id="trigger-preview" class="note">請先登入</p>',
 '<div class="button-row"><button id="check" class="action">更新狀態</button></div>',
 '<section class="card banked" id="banked-card"><div class="card-title"><strong id="reset-title">Banked Reset</strong><button id="reset-action" class="banked-button">Banked Reset</button></div><div id="reset-expiry" class="meta"></div></section>',
-'<section class="card compact global-reset-card"><button id="calendar-toggle" class="global-reset-line" type="button" aria-expanded="false" aria-controls="reset-calendar"><strong>Global Reset</strong><span id="global-reset-source" hidden></span><span class="calendar-chevron" aria-hidden="true">⌄</span></button><div class="global-reset-meta"><span id="global-reset">尚無資料</span><span id="global-countdown" hidden></span></div><div class="reset-calendar" id="reset-calendar" hidden><p class="global-source-line"><span>最近五週</span><button id="open-global-reset-source" type="button" title="查看公開社群紀錄（非 OpenAI 官方）">codex-reset.com</button></p><div id="calendar-grid" class="calendar-grid" aria-label="Global Reset 日曆"></div><div id="calendar-detail" class="calendar-detail" aria-live="polite"></div><div class="calendar-key"><span class="observed-key">● 已重置</span><span class="announced-key">○ 公告期限</span></div></div></section>',
+'<section class="card compact global-reset-card"><button id="calendar-toggle" class="global-reset-line" type="button" aria-expanded="false" aria-controls="reset-calendar"><strong>Global Reset</strong><span id="global-reset-source" hidden></span><span class="calendar-chevron" aria-hidden="true"></span></button><div class="global-reset-meta"><span id="global-reset">尚無資料</span><span id="global-countdown" hidden></span></div><div class="reset-calendar" id="reset-calendar" hidden><p class="global-source-line"><span>最近五週</span><button id="open-global-reset-source" type="button" title="查看公開社群紀錄（非 OpenAI 官方）">codex-reset.com</button></p><div id="calendar-grid" class="calendar-grid" aria-label="Global Reset 日曆"></div><div id="calendar-detail" class="calendar-detail" aria-live="polite"></div><div class="calendar-key"><span class="observed-key">● 已重置</span><span class="announced-key">○ 公告期限</span></div></div></section>',
 '</main>',
 '<main class="page" id="page-schedule">',
 '<p class="note" id="sync-plan-note" role="status" hidden></p>',
@@ -787,7 +787,7 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
    {name:"實際剩餘",type:"line",data:valid?actual:[],showSymbol:false,connectNulls:false,lineStyle:{width:2.4,color},itemStyle:{color},
     markLine:hasTimeline?{symbol:["none","none"],silent:true,label:{show:false},
       lineStyle:{color:p.grid,width:1,type:"solid"},
-      data:[{xAxis:start},{xAxis:end},...ticks.map(t=>({xAxis:t})),...(weekly?budgetMarks(plan?color:undefined):[]),...bandLines,...marks,...(inWindow?[{xAxis:now,lineStyle:{color:p.text,type:"dashed",width:1}}]:[])]}:undefined,
+      data:[...[...new Set([start,end,...ticks])].map(xAxis=>({xAxis,lineStyle:{color:p.grid,width:1,type:"solid" as const}})),...(weekly?budgetMarks(plan?color:undefined):[]),...bandLines,...marks,...(inWindow?[{xAxis:now,lineStyle:{color:p.text,type:"dashed",width:1}}]:[])]}:undefined,
     markArea:band?{silent:true,label:{show:false},itemStyle:{color:"rgba(47,128,237,.14)"},data:[[{xAxis:band[0]},{xAxis:band[1]}]]}:undefined}
   ],
   graphic:hasTimeline?[boundary(start,false),...tickLabels,boundary(end,true)]:!weekly&&snapshot?.signed_in?[]:[{
@@ -954,6 +954,7 @@ function render(){
   !banked.eligible?"適用額度需低於 80% 剩餘":"";
  const emptyBanked=available===0&&!s.armed;
  $("banked-card").classList.toggle("banked-empty",emptyBanked);
+ $("banked-card").classList.toggle("banked-needed",bankedResetNeedsAttention(u,available,s.signed_in&&!stale));
  $("reset-expiry").hidden=emptyBanked;
  setText($("reset-expiry"),(s.armed?"用盡後自動重置\n":"")+
   (active.length?active.map((c,i)=>(i+1)+". 到期 "+fdate(c.expires_at)+" · 剩 "+bankedCountdown(c.expires_at)).join("\n"):

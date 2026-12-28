@@ -28,3 +28,20 @@ test("canonical event messages and chart labels translate without changing store
  assert.equal(text("codex-reset.com"),"codex-reset.com");
  assert.equal(weekday(1),"一");
 });
+test("chart localization never changes structural strings or hex colors in either locale",()=>{
+ const option={backgroundColor:"#1f2227",grid:{borderColor:"#3d424b"},xAxis:{type:"time"},legend:{data:["5 小時","週用量"]},series:[{name:"週用量",type:"line",data:[[1,2]],lineStyle:{color:"#e89134"},markLine:{data:[{xAxis:5,lineStyle:{color:"#3d424b"},label:{formatter:"G 公告"}}]}}],graphic:[{style:{text:"G 期限",fill:"#a6acb7"}}]};
+ for(const lang of ["zh-TW","en"]){
+  setLocale(lang);
+  const out=chartLabels(option);
+  assert.equal(out.grid.borderColor,"#3d424b");
+  assert.equal(out.series[0].markLine.data[0].lineStyle.color,"#3d424b");
+  assert.equal(out.backgroundColor,"#1f2227");
+  assert.equal(out.graphic[0].style.fill,"#a6acb7");
+  assert.equal(out.series[0].lineStyle.color,"#e89134");
+  assert.equal(out.xAxis.type,"time");
+  assert.deepEqual(out.series[0].data,[[1,2]]);
+  assert.notEqual(out.series[0].markLine.data[0].label.formatter,"G 公告");
+  assert.equal(out.legend.data[1],lang==="en"?"Weekly usage":"週用量");
+ }
+ setLocale("zh-TW");
+});

@@ -94,11 +94,14 @@ export function setLocale(value:Locale,root?:Element){
 // ECharts options contain labels, legends, and marker captions, not persisted
 // event data. Preserve structural keys and callbacks; translate string values
 // solely in options presented to the chart.
-export function chartLabels<T>(value:T):T{
- if(typeof value==="string")return text(value) as T;
- if(Array.isArray(value))return value.map(chartLabels) as T;
+export function chartLabels<T>(value:T,field=""):T{
+ // Only human-readable strings may be translated. A CSS color such as
+ // #3d424b contains a duration-like substring; translating it breaks both
+ // canvas grid strokes and the legend's style. Structural values stay raw.
+ if(typeof value==="string")return (["name","text","formatter","legend.data"].includes(field)?text(value):value) as T;
+ if(Array.isArray(value))return value.map(v=>chartLabels(v,field)) as T;
  if(value&&typeof value==="object"&&Object.getPrototypeOf(value)===Object.prototype){
-  return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,chartLabels(v)])) as T;
+  return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,chartLabels(v,field==="legend"&&k==="data"?"legend.data":k)])) as T;
  }
  return value;
 }
