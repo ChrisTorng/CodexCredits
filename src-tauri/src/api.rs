@@ -265,11 +265,15 @@ fn apply_global_forecast(global:&mut Global,forecast:&Value,now_ms:i64){
  }else if signal["signal_type"]=="promise"&&window.is_null(){
   signal["summary"].as_str().and_then(|summary|explicit_pacific_deadline(summary,post))
  }else{None};
- if let Some(target)=target.filter(|target|stamp(target)>now_ms&&stamp(target)>stamp(post)){
+ if let Some(target)=target.filter(|target|stamp(target)>stamp(post)){
   global.announced_deadline_at=Some(target);global.announcement_post_at=Some(post.into());
  }
 }
 impl Global{
+ pub fn poll_interval_seconds(&self,now_ms:i64)->i64{
+  let deadline=self.announced_deadline_at.as_deref().map(stamp).unwrap_or(0);
+  if deadline>0&&now_ms>=deadline-3600_000&&now_ms<=deadline+3*3600_000{600}else{3600}
+ }
  pub fn merge_forecast(&mut self,old:&Self){
   // The full public calendar is independent of the local usage retention
   // and can be absent in older peers. Only replace it with a newer timeline.
@@ -366,7 +370,7 @@ pub async fn ntfy_send(topic:&str,title:&str,message:&str)->Result<(),String>{
   stale.merge_forecast(&g);assert_eq!(stale.announced_deadline_at,g.announced_deadline_at);
   stale.last_reset_at=Some("2026-12-26T03:00:00Z".into());
   stale.merge_forecast(&g);assert!(stale.announced_deadline_at.is_none());
-  apply_global_forecast(&mut g,&data,stamp("2026-12-27T00:00:00Z"));assert!(g.announced_deadline_at.is_none());
+  apply_global_forecast(&mut g,&data,stamp("2026-12-27T00:00:00Z"));assert_eq!(g.announced_deadline_at.as_deref(),Some("2026-12-27T00:00:00Z"));
   data["reset_outlook"]["display_signal"]["reset_type"]=serde_json::json!("banked");
   apply_global_forecast(&mut g,&data,now);assert!(g.announced_deadline_at.is_none());
  }
@@ -381,7 +385,10 @@ pub async fn ntfy_send(topic:&str,title:&str,message:&str)->Result<(),String>{
   apply_global_forecast(&mut g,&data,now);
   assert_eq!(g.announced_deadline_at.as_deref(),Some("2026-12-28T00:00:00Z"));
   apply_global_forecast(&mut g,&data,stamp("2026-12-28T00:00:00Z"));
-  assert!(g.announced_deadline_at.is_none());
+  assert_eq!(g.announced_deadline_at.as_deref(),Some("2026-12-28T00:00:00Z"));
+  data["latest_alert"]["state"]=serde_json::json!("resolved");
+  apply_global_forecast(&mut g,&data,stamp("2026-12-28T00:05:00Z"));assert!(g.announced_deadline_at.is_none());
+  data["latest_alert"]["state"]=serde_json::json!("active");
   data["official_signal"]["summary"]=serde_json::json!("Maybe another reset tomorrow.");
   apply_global_forecast(&mut g,&data,now);assert!(g.announced_deadline_at.is_none());
   assert_eq!(explicit_pacific_deadline("Reset today. Lands by 4:30 pm PDT.","2026-07-09T01:00:00Z").as_deref(),Some("2026-07-08T23:30:00Z"));

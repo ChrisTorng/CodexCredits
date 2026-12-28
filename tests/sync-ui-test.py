@@ -173,7 +173,7 @@ try:
             page.locator("#reset-action").click()
             page.evaluate("mockRemoveFirstCredit()")
             page.locator("#reset-now").click()
-            expect(page.locator("#toast-message")).to_contain_text("Banked Reset 未完成")
+            expect(page.locator("#toast-message")).to_contain_text("預存重置 未完成")
             assert page.evaluate("mockBankedId")== "a"
             assert not errors, errors
             page.close()

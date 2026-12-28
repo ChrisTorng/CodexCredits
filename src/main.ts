@@ -47,11 +47,11 @@ const icons={
 '<main class="page visible" id="page-status">',
 '<p id="account" class="account" role="status" hidden></p>',
 '<p id="home-sync-status" class="sync-summary" role="status" aria-live="polite">跨裝置同步：確認中…</p>',
-'<section class="card quota"><div class="card-title"><strong>5 小時</strong><div class="quota-values"><span id="primary-deviation" class="quota-deviation" title="與理想剩餘額度相減（百分點）"></span><strong id="primary-percent">—</strong></div></div><div class="quota-chart" id="primary-chart"></div><div class="chart-readout" id="primary-chart-readout" aria-live="off"></div></section>',
+'<section class="card quota"><div class="card-title"><strong>5 小時</strong><div class="quota-values"><span id="primary-deviation" class="quota-deviation" title="與理想剩餘額度相減（百分點）"></span><strong id="primary-percent">—</strong></div></div><div class="primary-plot"><div class="quota-chart" id="primary-chart"></div><button id="trigger" class="primary-start primary" title="以最小 Codex 請求開始 5 小時用量視窗" hidden>開始 5h</button></div><div class="chart-readout" id="primary-chart-readout" aria-live="off"></div></section>',
 '<section class="card quota weekly-quota"><div class="card-title"><strong><span id="weekly-title">週用量</span> <small class="weekly-grid-note" title="依實測估計，非官方固定額度">15.6%/格</small></strong><div class="quota-values"><span id="weekly-deviation" class="quota-deviation" title="與理想剩餘額度相減（百分點）"></span><strong id="weekly-percent">—</strong></div></div><div class="quota-chart" id="weekly-chart"></div><div class="chart-readout" id="weekly-chart-readout" aria-live="off"></div></section>',
 '<section class="card compact"><h2>下一次排程</h2><p id="status-next">尚未排程</p></section>',
 '<p id="trigger-preview" class="note">請先登入</p>',
-'<div class="button-row"><button id="check" class="action">更新狀態</button><button id="trigger" class="action" title="以最小 Codex 請求開始 5 小時用量視窗">開始 5h</button></div>',
+'<div class="button-row"><button id="check" class="action">更新狀態</button></div>',
 '<section class="card banked" id="banked-card"><div class="card-title"><strong id="reset-title">Banked Reset</strong><button id="reset-action" class="banked-button">Banked Reset</button></div><div id="reset-expiry" class="meta"></div></section>',
 '<section class="card compact global-reset-card"><button id="calendar-toggle" class="global-reset-line" type="button" aria-expanded="false" aria-controls="reset-calendar"><strong>Global Reset</strong><span id="global-reset-source" hidden></span><span class="calendar-chevron" aria-hidden="true">⌄</span></button><div class="global-reset-meta"><span id="global-reset">尚無資料</span><span id="global-countdown" hidden></span></div><div class="reset-calendar" id="reset-calendar" hidden><p class="global-source-line"><span>最近五週</span><button id="open-global-reset-source" type="button" title="查看公開社群紀錄（非 OpenAI 官方）">codex-reset.com</button></p><div id="calendar-grid" class="calendar-grid" aria-label="Global Reset 日曆"></div><div id="calendar-detail" class="calendar-detail" aria-live="polite"></div><div class="calendar-key"><span class="observed-key">● 已重置</span><span class="announced-key">○ 公告期限</span></div></div></section>',
 '</main>',
@@ -790,12 +790,12 @@ function paintQuota(id:string,used:number|null|undefined,reset:string|null|undef
       data:[{xAxis:start},{xAxis:end},...ticks.map(t=>({xAxis:t})),...(weekly?budgetMarks(plan?color:undefined):[]),...bandLines,...marks,...(inWindow?[{xAxis:now,lineStyle:{color:p.text,type:"dashed",width:1}}]:[])]}:undefined,
     markArea:band?{silent:true,label:{show:false},itemStyle:{color:"rgba(47,128,237,.14)"},data:[[{xAxis:band[0]},{xAxis:band[1]}]]}:undefined}
   ],
-  graphic:hasTimeline?[boundary(start,false),...tickLabels,boundary(end,true),...(idleTimeline?[{type:"text",silent:true,right:10,top:"40%",style:{text:"尚未啟動 · 前後各 5h 時間軸",fill:p.text,fontSize:10}}]:[])]:[{
+  graphic:hasTimeline?[boundary(start,false),...tickLabels,boundary(end,true)]:!weekly&&snapshot?.signed_in?[]:[{
    type:"text",left:10,top:"45%",style:{text:
     !snapshot?.signed_in?"請先登入":
     !snapshot?.usage?.checked_at?"正在取得最新用量…":
     (now-Date.parse(snapshot.usage.checked_at)>15*60000)?"等待更新狀態…":
-    weekly?"未啟動":"尚未啟動 · 等待觸發",fill:p.text,fontSize:11}
+    weekly?"未啟動":"",fill:p.text,fontSize:11}
   }]
  }),true);
  const readout=$(id+"-readout");
@@ -893,14 +893,14 @@ function renderGlobalCalendar(global:GlobalResetSummary|null){
  calendarSignature=signature;
  const grid=$("calendar-grid");grid.replaceChildren();
  for(const name of Array.from({length:7},(_,i)=>weekday(i))){const h=document.createElement("span");h.className="calendar-weekday";setText(h,name);grid.append(h);}
- const detail=(r:{at:number;kind:"observed"|"announced"})=>
-  (r.kind==="observed"?"已重置 ":"公告最遲 ")+compactLocalDateTime(new Date(r.at).toISOString());
+ const detail=(r:{at:number;kind:"observed"|"announced"|"overdue"})=>
+  (r.kind==="observed"?"已重置 ":r.kind==="overdue"?"公告逾時 ":"公告最遲 ")+compactLocalDateTime(new Date(r.at).toISOString());
  for(const d of days){
   const el=document.createElement(d.resets.length?"button":"span");el.className="calendar-day";
   setText(el,(d.day===1||d===days[0]?(new Date(d.at).getMonth()+1)+"/":"")+String(d.day));el.classList.toggle("calendar-today",new Date(d.at).toDateString()===new Date(now).toDateString());
   if(d.resets.length){
-   const observed=d.resets.some(r=>r.kind==="observed"),announced=d.resets.some(r=>r.kind==="announced");
-   el.classList.toggle("observed-reset",observed);el.classList.toggle("announced-reset",announced);
+   const observed=d.resets.some(r=>r.kind==="observed"),announced=d.resets.some(r=>r.kind==="announced"),overdue=d.resets.some(r=>r.kind==="overdue");
+   el.classList.toggle("observed-reset",observed);el.classList.toggle("announced-reset",announced);el.classList.toggle("overdue-reset",overdue);
    el.classList.toggle("calendar-selected",calendarSelection===d.at);
    setAttribute(el,"title",d.resets.map(detail).join(" · "));setAttribute(el,"aria-label",d.resets.map(detail).join(" · "));
    el.onclick=()=>{calendarSelection=d.at;renderGlobalCalendar(global);};
@@ -941,7 +941,9 @@ function render(){
    stale?(u?.checked_at?"上次採樣 "+fdate(u.checked_at)+" · 請更新狀態":"尚無最新用量 · 請更新狀態"):
    confirmed?"5h 視窗已確認啟動 · 下次可開始："+fdate(u?.five_reset):
    "5h 尚未確認啟動 · 可立即開始（目前重置時間可能只是預估）");
- ($("trigger") as HTMLButtonElement).disabled=!s.signed_in||stale||confirmed||!u?.allowed||u?.weekly===100;
+ const triggerButton=$("trigger") as HTMLButtonElement;
+ triggerButton.hidden=confirmed||!s.signed_in;
+ triggerButton.disabled=!s.signed_in||stale||confirmed||!u?.allowed||u?.weekly===100||updating;
  const credits=s.credits;const active=activeCreditsByExpiry(credits?.available??[]);const available=active.length;
  const banked=bankedResetEligibility(u);
  setText($("reset-title"),"Banked Reset ×"+available+(s.armed?" · 待命":""));
@@ -963,6 +965,8 @@ function render(){
  $("global-reset-source").hidden=!globalCard.announcement;
  setText($("global-countdown"),globalCard.countdown);
  $("global-countdown").hidden=!globalCard.countdown;
+ $("global-countdown").classList.toggle("overdue",globalCard.overdue);
+ setAttribute($("global-countdown"),"title",globalCard.overdue?"公告已逾時，尚待確認":"");
  renderGlobalCalendar(global);
  ($("mode") as HTMLSelectElement).value=mode;
  const policy=s.settings.missed_anchor_policy??"next_slot";

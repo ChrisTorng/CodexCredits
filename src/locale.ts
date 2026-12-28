@@ -14,6 +14,15 @@ let current:Locale="zh-TW";
 export function locale(){return current;}
 const catalog:Record<string,string>=messages;
 const han=/[\u3400-\u9fff]/;
+const terms=/Global Reset|Banked Reset|\bReset\b|\d+h\b|\d+m\b|\d+d\b|\b1w\b|\breset=|G (?:期限|公告|重置)|\bJob\b/i;
+const needsLocale=(s:string)=>han.test(s)||terms.test(s);
+function traditionalTerms(s:string):string{
+ return s.replace(/Global Reset/gi,"全域重置").replace(/Banked Reset/gi,"預存重置")
+  .replace(/\bReset\b/g,"重置").replace(/\breset=/g,"重置時間=")
+  .replace(/(\d+)h(?![a-z])/gi,"$1 小時").replace(/(\d+)m(?![a-z])/g,"$1 分").replace(/(\d+)d(?![a-z])/g,"$1 天")
+  .replace(/\b1w\b/g,"1 週").replace(/G 公告/g,"全域公告").replace(/G 重置/g,"全域重置").replace(/G 期限/g,"全域期限")
+  .replace(/\bJob\b/g,"工作");
+}
 const escape=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
 // Longest exact phrases first; only numeric suffixes/standalone weekdays
 // translate single characters, to avoid changing unrelated Chinese log text.
@@ -22,7 +31,8 @@ const combined=new RegExp(keys.map(escape).join("|"),"g");
 const weekdays:Record<string,string>={日:"Sun",一:"Mon",二:"Tue",三:"Wed",四:"Thu",五:"Fri",六:"Sat"};
 export function text(value:unknown):string {
  const s=String(value??"");
- if(current==="zh-TW"||!han.test(s))return s;
+ if(current==="zh-TW")return traditionalTerms(s);
+ if(!han.test(s))return s;
  if(Object.hasOwn(catalog,s.trim())){
   const match=s.trim(),translated=catalog[match];
   return s.slice(0,s.indexOf(match))+translated+s.slice(s.indexOf(match)+match.length);
@@ -53,14 +63,14 @@ const attrs=["title","aria-label","placeholder"] as const;
 function visit(el:Node){
  if(el.nodeType===Node.TEXT_NODE){
   const node=el as Text,raw=rawText.get(node)??node.data;
-  if(han.test(raw)){rawText.set(node,raw);const value=text(raw);if(node.data!==value)node.data=value;}
+  if(needsLocale(raw)){rawText.set(node,raw);const value=text(raw);if(node.data!==value)node.data=value;}
   return;
  }
  if(el instanceof Element){
   let map=rawAttrs.get(el);
   for(const attr of attrs){
    const raw=map?.get(attr)??el.getAttribute(attr);
-   if(raw!==null&&raw!==undefined&&han.test(raw)){
+   if(raw!==null&&raw!==undefined&&needsLocale(raw)){
     if(!map){map=new Map();rawAttrs.set(el,map);}map.set(attr,raw);el.setAttribute(attr,text(raw));
    }
   }
@@ -70,13 +80,13 @@ function visit(el:Node){
 export function localizeMarkup(el:Element){visit(el);}
 export function setText(el:Element,value:unknown){
  const raw=String(value??""),node=document.createTextNode(text(raw));
- if(han.test(raw))rawText.set(node,raw);el.replaceChildren(node);
+ if(needsLocale(raw))rawText.set(node,raw);el.replaceChildren(node);
 }
 export function setAttribute(el:Element,attr:string,value:unknown){
  const raw=String(value??"");let map=rawAttrs.get(el);
  if(!map){map=new Map();rawAttrs.set(el,map);}map.set(attr,raw);el.setAttribute(attr,text(raw));
 }
-export function textNode(value:string){const node=document.createTextNode(text(value));if(han.test(value))rawText.set(node,value);return node;}
+export function textNode(value:string){const node=document.createTextNode(text(value));if(needsLocale(value))rawText.set(node,value);return node;}
 export function setLocale(value:Locale,root?:Element){
  current=value;
  if(root){document.documentElement.lang=current;document.documentElement.dataset.locale=current;visit(root);}

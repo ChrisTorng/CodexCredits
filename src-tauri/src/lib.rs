@@ -379,7 +379,7 @@ async fn refresh_internal(s:&State,force_aux:bool)->Result<api::Usage,String>{
    Err(e)=>record(s,"warning",&format!("Banked Reset 查詢失敗: {e}")),
   }
  }
- let check_global={let last=s.last_global.lock().unwrap();force_aux||now()-*last>=3600};
+ let check_global={let interval=s.global.lock().unwrap().as_ref().map(|g|g.poll_interval_seconds(now()*1000)).unwrap_or(3600);let last=s.last_global.lock().unwrap();force_aux||now()-*last>=interval};
  if check_global{
   match api::global_reset().await{
    Ok((value,verified))=>{

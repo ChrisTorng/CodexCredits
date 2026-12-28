@@ -32,7 +32,9 @@ final class UiLocale {
         }catch(Exception e){return false;}
     }
     static String text(Context c,String raw){
-        if(raw==null||!english(c)||!load(c))return raw;
+        if(raw==null)return raw;
+        if(!english(c))return raw.replace("Global Reset","全域重置").replace("Banked Reset","預存重置").replace("Reset","重置").replace("5h","5 小時").replace("5H","5 小時").replace("1w","1 週").replace("reset=","重置時間=").replace("Job","工作");
+        if(!load(c))return raw;
         Matcher m=pattern.matcher(raw);StringBuffer out=new StringBuffer();
         while(m.find()){
             String translated=catalog.optString(m.group(),m.group());

@@ -19,7 +19,7 @@ test("only a still-pending dated announcement appears, not a historic estimate",
  const g={last_reset_at:"2026-12-25T22:49:12Z",avg_days:3,median_days:2,
   announcement_post_at:"2026-12-25T22:49:48Z",announced_deadline_at:"2026-12-27T00:00:00Z"};
  assert.match(globalResetSummary(g,now),/公告最遲/);
- assert.doesNotMatch(globalResetSummary(g,Date.parse("2026-12-27T00:00:00Z")),/公告最遲/);
+ assert.match(globalResetSummary(g,Date.parse("2026-12-27T00:00:00Z")),/逾時.*待確認/);
  assert.doesNotMatch(globalResetSummary({...g,last_reset_at:"2026-12-26T04:00:00Z"},now),/公告最遲/);
 });
 
@@ -35,6 +35,7 @@ test("calendar uses full verified public history, not local retention or unannou
  assert.equal(calendarMonth(2026,11,g,now).days[26].resets[0].kind,"announced");
  assert.equal(calendarResets({...g,announcement_post_at:null,verified_reset_times:[past,recent]},now).length,2);
  assert.equal(calendarResets({...g,verified_reset_times:[past,recent]},Date.parse(future)).filter(x=>x.kind==="announced").length,0);
+ assert.equal(calendarResets({...g,verified_reset_times:[past,recent]},Date.parse(future)).filter(x=>x.kind==="overdue").length,1);
 });
 
 test("five weeks ending at the announced week or today, crossing months",()=>{
@@ -61,6 +62,10 @@ test("Global Reset target only replaces a later weekly deadline and starts at cu
  assert.equal(globalQuotaPlan(g,iso(now+4*h),20,now),null);
  assert.equal(globalQuotaPlan(g,iso(now+5*h),20,now),null);
  assert.equal(globalQuotaPlan(g,end,20,now+5*h),null);
+ assert.equal(globalResetCard(g,now+5*h+60000).overdue,true);assert.match(globalResetCard(g,now+5*h+60000).countdown,/逾時.*待確認/);
+ assert.equal(globalResetCard({...g,last_reset_at:iso(now+5*h+60000)},now+5*h+60000).countdown,"");
+ const newAnnouncement={...g,announcement_post_at:iso(now+5*h+60000),announced_deadline_at:iso(now+8*h)};
+ assert.ok(globalQuotaPlan(newAnnouncement,end,20,now+6*h));
  assert.equal(globalQuotaPlan(g,end,null,now),null);
  assert.equal(globalQuotaPlan({...g,last_reset_at:iso(now-h/2)},end,20,now),null);
  const reachable=globalQuotaPlan(g,end,90,now);

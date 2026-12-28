@@ -349,3 +349,13 @@ input,select{min-height:38px;border-radius:6px}
 .quota{display:flex;flex-direction:column}
 .quota .quota-chart{flex:1;min-height:0;height:auto}
 .quota .chart-readout{flex:0 0 15px}
+
+/* Start control belongs to the inactive five-hour plot, not the toolbar.
+   The confirmed chart is never obscured by a disabled action. */
+.primary-plot{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+.primary-plot .quota-chart{flex:1;min-height:0;height:auto}
+.primary-start{position:absolute;z-index:2;left:50%;top:46%;transform:translate(-50%,-50%);padding:5px 18px;min-height:36px;white-space:nowrap;font-weight:650;box-shadow:0 2px 6px #0002}
+.primary-start[hidden]{display:none!important}
+.primary-start:disabled{background:var(--button);color:var(--sub);border:1px solid var(--border);opacity:1;box-shadow:none}
+#global-countdown.overdue{color:var(--warning)}
+.calendar-day.overdue-reset{border:1.5px dashed var(--warning);color:var(--warning)}

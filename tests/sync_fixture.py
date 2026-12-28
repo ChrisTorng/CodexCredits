@@ -19,6 +19,11 @@ MOCK = r"""
    announcement_post_at:iso(now-3500000),announced_deadline_at:iso(now+1800000),forecast_checked_at:iso(now),verified_reset_times:[iso(now-45*86400000),iso(now-3600000)]};
  };
  window.mockSlowRefresh=false;
+ window.mockIdle=()=>{
+   snapshot.usage.primary_confirmed=false;snapshot.usage.five_hour=0;snapshot.usage.checked_at=iso(Date.now());snapshot.usage.allowed=true;
+   snapshot.next={at:Math.floor((now+1800000)/1000),kind:"anchor",reason:"5h 重置後接續",auto_count:1};
+ };
+ window.mockStarted=()=>{snapshot.usage.primary_confirmed=true;snapshot.usage.five_hour=2;snapshot.usage.five_reset=iso(Date.now()+5*3600000);snapshot.usage.checked_at=iso(Date.now());};
 
  window.mockBankedId=null;
  window.mockArmId=null;
@@ -42,6 +47,7 @@ MOCK = r"""
    if(cmd==='plugin:app|version')return '9.9.9';
    if(cmd==='get_local_state')return {snapshot,history,events:window.localeFixture?[{at:iso(now-60_000),kind:'scheduler',detail:'接續請求已完成，稍後只查詢用量以確認新 5h 視窗 (Android)'}]:[]};
    if(cmd==='get_snapshot')return snapshot;
+   if(cmd==='manual_trigger'){mockStarted();return 'started';}
    if(cmd==='set_ui_language'){settings.language=args.language;localStorage.setItem('test-language',args.language);return snapshot;}
    if(cmd==='refresh'){
     if(mockSlowRefresh)await new Promise(r=>setTimeout(r,1200));

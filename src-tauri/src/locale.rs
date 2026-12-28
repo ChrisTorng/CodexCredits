@@ -21,7 +21,7 @@ fn system_chinese()->bool{
 }
 pub fn english(pref:&str)->bool{pref=="en"||(pref=="system"&&!system_chinese())}
 pub fn translate(value:&str,pref:&str)->String{
- if !english(pref){return value.into()}
+ if !english(pref){return value.replace("Global Reset","全域重置").replace("Banked Reset","預存重置").replace("Reset","重置").replace("5h","5 小時").replace("5H","5 小時").replace("1w","1 週").replace("reset=","重置時間=").replace("Job","工作")}
  let mut out=String::new();let mut rest=value;
  while !rest.is_empty(){
   if let Some((key,translation))=catalog().iter().find(|(key,_)|rest.starts_with(key)){
@@ -50,6 +50,7 @@ mod tests{
  #[test]fn localize_known_notifications(){
   assert_eq!(translate("Codex 排程錯誤","en"),"Codex scheduling error");
   assert_eq!(translate("Codex 排程錯誤","zh-TW"),"Codex 排程錯誤");
+  assert_eq!(translate("Global Reset","zh-TW"),"全域重置");
   assert!(translate("5h 剩餘 42%","en").contains("42%"));
  }
 }

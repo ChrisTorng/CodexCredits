@@ -4,10 +4,13 @@ export type GlobalResetSummary={
  median_estimate_at?:string|null;p24?:number|null;p48?:number|null;age_days?:number|null;
  forecast_checked_at?:string|null;announced_deadline_at?:string|null;announcement_post_at?:string|null;timeline_checked_at?:string|null;verified_reset_times?:string[]|null
 };
-/** Only a future, dated announcement. The historical-statistics forecast is never a deadline. */
-export function announcedDeadline(global:GlobalResetSummary|null|undefined,now=Date.now()):number|null{
+/** A dated, still-active official commitment. An overdue deadline is not proof of a reset. */
+export function pendingAnnouncement(global:GlobalResetSummary|null|undefined,now=Date.now()):number|null{
  const target=Date.parse(global?.announced_deadline_at??""),post=Date.parse(global?.announcement_post_at??""),last=Date.parse(global?.last_reset_at??"");
- return Number.isFinite(target)&&Number.isFinite(post)&&Number.isFinite(last)&&target>now&&post<=now&&post>last&&target>post?target:null;
+ return Number.isFinite(target)&&Number.isFinite(post)&&Number.isFinite(last)&&post<=now&&post>last&&target>post?target:null;
+}
+export function announcedDeadline(global:GlobalResetSummary|null|undefined,now=Date.now()):number|null{
+ const target=pendingAnnouncement(global,now);return target!==null&&target>now?target:null;
 }
 
 /** Compact countdown; round up so a pending deadline never says zero. */
@@ -56,10 +59,10 @@ export function globalQuotaPlan(global:GlobalResetSummary|null|undefined,weeklyR
 }
 
 export function globalResetCard(global:GlobalResetSummary|null,now=Date.now()){
- const last=Date.parse(global?.last_reset_at??""),deadline=announcedDeadline(global,now);
+ const last=Date.parse(global?.last_reset_at??""),deadline=pendingAnnouncement(global,now),overdue=deadline!==null&&deadline<=now;
  return {last:Number.isFinite(last)&&last<=now?"上次 "+compactLocalDateTime(global?.last_reset_at)+" · 已 "+resetCountdown(now-last):"尚無有效重置紀錄",
   announcement:deadline===null?"": "公告最遲 "+compactLocalDateTime(new Date(deadline).toISOString()),
-  countdown:deadline===null?"":"剩 "+resetCountdown(deadline-now)};
+  countdown:deadline===null?"":overdue?"逾時 "+resetCountdown(now-deadline)+" · 待確認":"剩 "+resetCountdown(deadline-now),overdue};
 }
 
 export function globalResetSummary(global:GlobalResetSummary|null,now=Date.now()):string{
@@ -68,18 +71,18 @@ export function globalResetSummary(global:GlobalResetSummary|null,now=Date.now()
  if(!Number.isFinite(last)||last>now)return "Global Reset 記錄時間異常，等待重新更新";
  const elapsed=Math.floor((now-last)/60000);
  const age=`${Math.floor(elapsed/60)} 小時 ${elapsed%60} 分`;
- const deadline=announcedDeadline(global,now);
- const stats=deadline!==null?"\n公告最遲 "+compactLocalDateTime(new Date(deadline).toISOString())+" · 剩 "+resetCountdown(deadline-now):"";
+ const card=globalResetCard(global,now);
+ const stats=card.announcement?"\n"+card.announcement+" · "+card.countdown:"";
  return "上次 "+compactLocalDateTime(global.last_reset_at)+" · 已 "+age+stats;
 }
 
 
-export type CalendarReset={at:number;kind:"observed"|"announced"};
+export type CalendarReset={at:number;kind:"observed"|"announced"|"overdue"};
 export function calendarResets(global:GlobalResetSummary|null|undefined,now=Date.now()):CalendarReset[]{
  const source=[...(global?.verified_reset_times??[]),global?.last_reset_at??""];
  const times=[...new Set(source.map(value=>Date.parse(value)).filter(t=>Number.isFinite(t)&&t<=now))].sort((a,b)=>a-b);
- const deadline=announcedDeadline(global,now);
- return [...times.map(at=>({at,kind:"observed" as const})),...(deadline===null?[]:[{at:deadline,kind:"announced" as const}])];
+ const deadline=pendingAnnouncement(global,now);
+ return [...times.map(at=>({at,kind:"observed" as const})),...(deadline===null?[]:[{at:deadline,kind:deadline>now?"announced" as const:"overdue" as const}])];
 }
 export function calendarMonth(year:number,month:number,global:GlobalResetSummary|null|undefined,now=Date.now()){
  const first=new Date(year,month,1),count=new Date(first.getFullYear(),first.getMonth()+1,0).getDate();

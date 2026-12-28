@@ -18,7 +18,7 @@ out=project/"src/main/java/com/christorng/androidcodextools"
 out.mkdir(parents=True,exist_ok=True)
 names=["AlarmReceiver","AlarmWorkService","AndroidNotifications","BackupJobService","BootReceiver",
        "CodexClient","SamplingJobService","ScheduleConfig","ScheduleDelivery","Scheduler",
-       "SecureStore","UsageHistory","DeviceSync","CreditSyncState","UiLocale"]
+       "SecureStore","UsageHistory","DeviceSync","CreditSyncState","UiLocale","GlobalAnnouncement"]
 for name in names:
     source=android_sources/(name+".java")
     # Apply the display name to the staged copy.

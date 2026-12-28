@@ -731,5 +731,10 @@
   "（估）": "(est.)",
   "正在取得用量": "Fetching usage",
   "次：": "×:",
-  "(+1日)": "(+1d)"
+  "(+1日)": "(+1d)",
+  "逾時": "Overdue",
+  "待確認": "Unconfirmed",
+  "公告逾時": "Announcement overdue",
+  "公告期限已過": "Announcement overdue",
+  "公告已逾時，尚待確認": "Announcement overdue, unconfirmed"
 }

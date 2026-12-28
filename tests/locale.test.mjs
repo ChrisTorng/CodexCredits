@@ -21,6 +21,10 @@ test("canonical event messages and chart labels translate without changing store
  assert.equal(chartLabels(option).series[0].name,"Weekly usage");
  assert.equal(option.series[0].name,"週用量");
  setLocale("zh-TW");
- assert.equal(text(raw),raw);
+ assert.match(text(raw),/5 小時/);
+ assert.equal(text("Global Reset"),"全域重置");
+ assert.equal(text("Banked Reset"),"預存重置");
+ assert.equal(text("開始 5h"),"開始 5 小時");
+ assert.equal(text("codex-reset.com"),"codex-reset.com");
  assert.equal(weekday(1),"一");
 });

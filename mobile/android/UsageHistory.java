@@ -200,23 +200,30 @@ final class UsageHistory {
         JSONObject signal=forecast.optJSONObject("official_signal"),outlook=forecast.optJSONObject("reset_outlook"),alert=forecast.optJSONObject("latest_alert");
         if(signal==null||outlook==null||alert==null)return out;
         JSONObject display=outlook.optJSONObject("display_signal"),window=signal.optJSONObject("window");
-        if(display==null||window==null)return out;
-        String id=signal.optString("tweet_id",""),post=signal.optString("at",""),target=window.optString("target_at","");
-        long posted=CreditSyncState.stamp(post),deadline=CreditSyncState.stamp(target);
-        if("announced".equals(forecast.optString("mode"))&&"dated_commitment".equals(signal.optString("signal_type"))
-          &&"global".equals(display.optString("reset_type"))&&id.matches("[0-9]+")&&id.equals(display.optString("tweet_id"))
-          &&"active".equals(alert.optString("state"))&&id.equals(alert.optString("id"))
-          &&"deadline".equals(window.optString("target_kind"))&&target.equals(window.optString("end_at"))
-          &&posted>last&&posted<=now&&deadline>now&&deadline>posted){
-            out.put("announced_deadline_at",target).put("announcement_post_at",post);
-        }
+        if(display==null)return out;
+        String id=signal.optString("tweet_id",""),post=signal.optString("at","");
+        long posted=CreditSyncState.stamp(post);
+        if(!"announced".equals(forecast.optString("mode"))||!"global".equals(display.optString("reset_type"))
+          ||!id.matches("[0-9]+")||!id.equals(display.optString("tweet_id"))
+          ||!"active".equals(alert.optString("state"))||!id.equals(alert.optString("id"))||posted<=last||posted>now)return out;
+        String target="";
+        if("dated_commitment".equals(signal.optString("signal_type"))&&window!=null&&"deadline".equals(window.optString("target_kind"))
+          &&window.optString("target_at","").equals(window.optString("end_at","")))target=window.optString("target_at","");
+        else if("promise".equals(signal.optString("signal_type"))&&window==null)
+            target=GlobalAnnouncement.explicitPacificDeadline(signal.optString("summary",""),post);
+        long deadline=CreditSyncState.stamp(target);
+        // Active overdue commitments are retained until the source confirms or
+        // supersedes them, but never treated as proof of an actual reset.
+        if(deadline>posted)out.put("announced_deadline_at",target).put("announcement_post_at",post);
         return out;
     }
 
     static void refreshGlobalResetStats(Context c,boolean force){
         long now=System.currentTimeMillis();
         long lastCheck=prefs(c).getLong(KEY_GLOBAL_STATS_AT,0);
-        if(!force&&now-lastCheck<60*60_000L)return;
+        GlobalResetStats current=loadGlobalResetStats(c);
+        long deadline=current==null?0:CreditSyncState.stamp(current.announcedDeadlineAt);
+        if(!force&&now-lastCheck<GlobalAnnouncement.pollIntervalMs(deadline,now))return;
         try{
             CodexClient cli=new CodexClient(c);
             long lastReset=0;
